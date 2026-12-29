@@ -8,11 +8,6 @@ on:
         required: true
         default: false
         type: boolean
-      allow_overwrite:
-        description: "Replace existing Android signing secrets (leave unchecked for normal setup)"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -24,85 +19,363 @@ concurrency:
 jobs:
   initialize-signing:
     runs-on: ubuntu-latest
+
     steps:
       - name: Verify explicit confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm_initialize }}
         run: |
-          if [ "${{ inputs.confirm_initialize }}" != "true" ]; then
-            echo "Initialization cancelled: confirm_initialize must be checked."
+          if [ "$CONFIRM" != "true" ]; then
+            echo "Initialization cancelled."
             exit 1
           fi
 
-      - name: Check required bootstrap and backup secrets
+      - name: Validate required secrets and check for existing signing secrets
         env:
-          BOOTSTRAP_SECRETS_TOKEN: ${{ secrets.BOOTSTRAP_SECRETS_TOKEN }}
-          ANDROID_KEYSTORE_BACKUP_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_BACKUP_PASSWORD }}
+          BOOTSTRAP_TOKEN: ${{ secrets.BOOTSTRAP_SECRETS_TOKEN }}
+          BACKUP_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_BACKUP_PASSWORD }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          MISSING=0
-          if [ -z "$BOOTSTRAP_SECRETS_TOKEN" ]; then
-            echo "Missing required repository secret: BOOTSTRAP_SECRETS_TOKEN."
-            echo "Create a temporary fine-grained PAT restricted to this repository with Secrets Read & Write permission and store it as BOOTSTRAP_SECRETS_TOKEN."
-            MISSING=1
-          fi
-          if [ -z "$ANDROID_KEYSTORE_BACKUP_PASSWORD" ]; then
-            echo "Missing required repository secret: ANDROID_KEYSTORE_BACKUP_PASSWORD."
-            echo "Add a strong, independent backup encryption password (at least 16 characters) before running this workflow."
-            MISSING=1
-          elif [ "${#ANDROID_KEYSTORE_BACKUP_PASSWORD}" -lt 16 ]; then
-            echo "ANDROID_KEYSTORE_BACKUP_PASSWORD must be at least 16 characters long."
-            MISSING=1
-          fi
-          if [ "$MISSING" -ne 0 ]; then
-            exit 1
-          fi
-          echo "Required bootstrap and backup encryption secrets are present."
-
-      - name: Setup Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: "temurin"
-          java-version: "21"
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install PyNaCl (libsodium) in isolated environment
-        run: |
-          python3 -m venv "${RUNNER_TEMP}/pynacl-venv"
-          "${RUNNER_TEMP}/pynacl-venv/bin/pip" install --quiet --disable-pip-version-check pynacl==1.5.0
-
-      - name: Generate keystore, verify encrypted backup, and store GitHub Actions secrets
-        env:
-          BOOTSTRAP_SECRETS_TOKEN: ${{ secrets.BOOTSTRAP_SECRETS_TOKEN }}
-          ANDROID_KEYSTORE_BACKUP_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_BACKUP_PASSWORD }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
-          KEYSTORE_ALIAS: "sweet-chomp"
-          KEYSTORE_PATH: ${{ runner.temp }}/sweet-chomp-release.keystore
-          BACKUP_ENC_PATH: ${{ runner.temp }}/sweet-chomp-release.keystore.enc
-          BACKUP_VERIFY_PATH: ${{ runner.temp }}/sweet-chomp-verify.keystore
-        run: |
-          "${RUNNER_TEMP}/pynacl-venv/bin/python" - <<'PY'
-          import base64
-          import hashlib
+          python3 - <<'PY'
           import json
           import os
-          import secrets
-          import string
-          import subprocess
           import sys
-          import urllib.error
           import urllib.request
+          import urllib.error
 
-          from nacl import encoding, public
+          token = os.environ.get("BOOTSTRAP_TOKEN", "")
+          password = os.environ.get("BACKUP_PASSWORD", "")
+          repo = os.environ.get("REPOSITORY", "")
 
-          REQUIRED_SECRETS = (
+          if not token:
+              sys.exit("Missing BOOTSTRAP_SECRETS_TOKEN.")
+          if len(password) < 16:
+              sys.exit("ANDROID_KEYSTORE_BACKUP_PASSWORD must contain at least 16 characters.")
+          if not repo:
+              sys.exit("Repository information is missing.")
+
+          names = {
               "ANDROID_KEYSTORE_BASE64",
               "ANDROID_KEYSTORE_PASSWORD",
               "ANDROID_KEY_ALIAS",
               "ANDROID_KEY_PASSWORD",
+          }
+
+          url = f"https://api.github.com/repos/{repo}/actions/secrets?per_page=100"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "sweet-chomp-signing-init",
+          }
+
+          try:
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  data = json.loads(response.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              sys.exit(f"GitHub Secrets permission or API check failed (HTTP {exc.code}).")
+          except Exception:
+              sys.exit("Unable to validate GitHub Secrets access.")
+
+          existing = {
+              item.get("name")
+              for item in data.get("secrets", [])
+          }
+
+          conflicts = sorted(names.intersection(existing))
+          if conflicts:
+              sys.exit(
+                  "Signing secrets already exist. Initialization stopped to protect "
+                  "the existing signing identity. Do not overwrite them."
+              )
+
+          print("Preflight passed. No existing Android signing secrets were found.")
+          print("Backup password is present.")
+          PY
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install encryption library
+        run: |
+          python -m pip install --disable-pip-version-check pynacl==1.5.0
+
+      - name: Generate keystore and create authenticated encrypted backup
+        env:
+          BACKUP_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_BACKUP_PASSWORD }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          umask 077
+          python - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import secrets
+          import shutil
+          import string
+          import subprocess
+          import sys
+          import zipfile
+
+          from nacl.secret import SecretBox
+
+          APP_ID = "com.sweetchomp.evolution"
+          ALIAS = "sweet-chomp"
+          MAGIC = b"SCEKS1"
+          ITERATIONS = 600000
+
+          temp = os.environ["RUNNER_TEMP"]
+          backup_password = os.environ["BACKUP_PASSWORD"]
+
+          if len(backup_password) < 16:
+              sys.exit("Backup password is too short.")
+
+          def make_password(length=40):
+              alphabet = string.ascii_letters + string.digits + "-_"
+              while True:
+                  value = "".join(secrets.choice(alphabet) for _ in range(length))
+                  if (
+                      any(c.islower() for c in value)
+                      and any(c.isupper() for c in value)
+                      and any(c.isdigit() for c in value)
+                  ):
+                      return value
+
+          def run_keytool(args, env):
+              result = subprocess.run(
+                  ["keytool"] + args,
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  raise RuntimeError("Java keystore operation failed.")
+              return result
+
+          def derive_key(password, salt):
+              return hashlib.pbkdf2_hmac(
+                  "sha256",
+                  password.encode("utf-8"),
+                  salt,
+                  ITERATIONS,
+                  dklen=SecretBox.KEY_SIZE,
+              )
+
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+
+          keystore_path = os.path.join(temp, "sweet-chomp-release.jks")
+          encrypted_path = os.path.join(
+              temp, "sweet-chomp-release.keystore.enc"
           )
+          verify_path = os.path.join(temp, "sweet-chomp-verify.jks")
+          csr_path = os.path.join(temp, "sweet-chomp-verify.csr")
+
+          try:
+              store_password = make_password()
+              key_password = make_password()
+
+              if backup_password in (store_password, key_password):
+                  raise RuntimeError("Backup password must be independent.")
+
+              key_env = os.environ.copy()
+              key_env["KS_PASS"] = store_password
+              key_env["KEY_PASS"] = key_password
+
+              run_keytool(
+                  [
+                      "-genkeypair",
+                      "-storetype", "JKS",
+                      "-keystore", keystore_path,
+                      "-alias", ALIAS,
+                      "-keyalg", "RSA",
+                      "-keysize", "2048",
+                      "-validity", "10000",
+                      "-dname",
+                      "CN=com.sweetchomp.evolution, OU=Mobile, O=Sweet Chomp Evolution, C=US",
+                      "-storepass:env", "KS_PASS",
+                      "-keypass:env", "KEY_PASS",
+                  ],
+                  key_env,
+              )
+
+              os.chmod(keystore_path, 0o600)
+
+              with open(keystore_path, "rb") as source:
+                  keystore_bytes = source.read()
+
+              metadata = {
+                  "format": "sweet-chomp-android-signing-backup",
+                  "format_version": 1,
+                  "application_id": APP_ID,
+                  "key_alias": ALIAS,
+                  "keystore_type": "JKS",
+                  "keystore_password": store_password,
+                  "key_password": key_password,
+                  "keystore_sha256": sha256(keystore_bytes),
+                  "key_algorithm": "RSA",
+                  "key_size": 2048,
+                  "validity_days": 10000,
+              }
+
+              # Build a complete archive in memory.
+              archive_buffer = io.BytesIO()
+              with zipfile.ZipFile(
+                  archive_buffer, "w", compression=zipfile.ZIP_DEFLATED
+              ) as archive:
+                  archive.writestr("keystore.jks", keystore_bytes)
+                  archive.writestr(
+                      "metadata.json",
+                      json.dumps(metadata, separators=(",", ":")).encode("utf-8"),
+                  )
+
+              archive_bytes = archive_buffer.getvalue()
+
+              # Authenticated XSalsa20-Poly1305 encryption.
+              salt = secrets.token_bytes(16)
+              nonce = secrets.token_bytes(SecretBox.NONCE_SIZE)
+              key = derive_key(backup_password, salt)
+              box = SecretBox(key)
+              encrypted = box.encrypt(archive_bytes, nonce)
+
+              # File format: magic + salt + nonce + authenticated ciphertext.
+              ciphertext = encrypted.ciphertext
+              with open(encrypted_path, "wb") as output:
+                  output.write(MAGIC + salt + nonce + ciphertext)
+
+              os.chmod(encrypted_path, 0o600)
+
+              # Verify authentication, archive contents, checksum and JKS.
+              with open(encrypted_path, "rb") as source:
+                  payload = source.read()
+
+              if not payload.startswith(MAGIC):
+                  raise RuntimeError("Backup format verification failed.")
+
+              offset = len(MAGIC)
+              recovered_salt = payload[offset:offset + 16]
+              offset += 16
+              recovered_nonce = payload[offset:offset + SecretBox.NONCE_SIZE]
+              offset += SecretBox.NONCE_SIZE
+              recovered_ciphertext = payload[offset:]
+
+              recovered_key = derive_key(backup_password, recovered_salt)
+              recovered_archive = SecretBox(recovered_key).decrypt(
+                  recovered_ciphertext, recovered_nonce
+              )
+
+              with zipfile.ZipFile(io.BytesIO(recovered_archive), "r") as archive:
+                  recovered_metadata = json.loads(
+                      archive.read("metadata.json").decode("utf-8")
+                  )
+                  recovered_jks = archive.read("keystore.jks")
+
+              if sha256(recovered_jks) != recovered_metadata["keystore_sha256"]:
+                  raise RuntimeError("Recovered keystore checksum mismatch.")
+
+              if recovered_metadata["application_id"] != APP_ID:
+                  raise RuntimeError("Application identity mismatch.")
+
+              if recovered_metadata["key_alias"] != ALIAS:
+                  raise RuntimeError("Signing alias mismatch.")
+
+              with open(verify_path, "wb") as output:
+                  output.write(recovered_jks)
+              os.chmod(verify_path, 0o600)
+
+              verify_env = os.environ.copy()
+              verify_env["KS_PASS"] = recovered_metadata["keystore_password"]
+              verify_env["KEY_PASS"] = recovered_metadata["key_password"]
+
+              run_keytool(
+                  [
+                      "-list",
+                      "-keystore", verify_path,
+                      "-alias", ALIAS,
+                      "-storepass:env", "KS_PASS",
+                  ],
+                  verify_env,
+              )
+
+              # Exercise the private key using the recovered key password.
+              run_keytool(
+                  [
+                      "-certreq",
+                      "-keystore", verify_path,
+                      "-alias", ALIAS,
+                      "-storepass:env", "KS_PASS",
+                      "-keypass:env", "KEY_PASS",
+                      "-file", csr_path,
+                  ],
+                  verify_env,
+              )
+
+              print("Authenticated backup created and verified.")
+              print("Recovered JKS, metadata, store password and key password verified.")
+              print("No signing passwords or private key contents were printed.")
+
+          except Exception:
+              print(
+                  "Keystore or encrypted backup creation/verification failed. "
+                  "No signing secrets have been stored.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          finally:
+              for path in (keystore_path, verify_path, csr_path):
+                  try:
+                      if os.path.exists(path):
+                          os.remove(path)
+                  except OSError:
+                      pass
+          PY
+
+      - name: Upload complete encrypted recovery backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweet-chomp-android-keystore-encrypted-backup
+          path: ${{ runner.temp }}/sweet-chomp-release.keystore.enc
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Restore verified backup in memory and store GitHub signing secrets
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.BOOTSTRAP_SECRETS_TOKEN }}
+          BACKUP_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_BACKUP_PASSWORD }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import base64
+          import hashlib
+          import io
+          import json
+          import os
+          import secrets
+          import sys
+          import urllib.error
+          import urllib.request
+          import zipfile
+
+          from nacl import encoding, public
+          from nacl.secret import SecretBox
+
+          MAGIC = b"SCEKS1"
+          ITERATIONS = 600000
+          APP_ID = "com.sweetchomp.evolution"
+          ALIAS = "sweet-chomp"
 
           def api_request(method, url, token, payload=None):
               headers = {
@@ -116,333 +389,135 @@ jobs:
                   data = json.dumps(payload).encode("utf-8")
                   headers["Content-Type"] = "application/json"
 
-              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              request = urllib.request.Request(
+                  url, data=data, headers=headers, method=method
+              )
               try:
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      body = resp.read().decode("utf-8")
-                      return resp.status, (json.loads(body) if body else {})
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read().decode("utf-8")
+                      return response.status, json.loads(body) if body else {}
               except urllib.error.HTTPError as exc:
-                  # Never dump request bodies, headers, tokens, or secret payloads
-                  raise RuntimeError(f"GitHub API {method} failed with HTTP {exc.code}") from None
+                  raise RuntimeError(
+                      f"GitHub API request failed (HTTP {exc.code})."
+                  ) from None
 
-          def generate_password(length=40):
-              alphabet = string.ascii_letters + string.digits + "-_"
-              while True:
-                  pwd = "".join(secrets.choice(alphabet) for _ in range(length))
-                  if (
-                      any(c.islower() for c in pwd)
-                      and any(c.isupper() for c in pwd)
-                      and any(c.isdigit() for c in pwd)
-                  ):
-                      return pwd
+          def derive_key(password, salt):
+              return hashlib.pbkdf2_hmac(
+                  "sha256", password.encode("utf-8"), salt,
+                  ITERATIONS, dklen=SecretBox.KEY_SIZE
+              )
 
-          def encrypt_secret(public_key_b64, plaintext):
-              pub_key = public.PublicKey(public_key_b64.encode("utf-8"), encoding.Base64Encoder())
-              sealed_box = public.SealedBox(pub_key)
-              encrypted = sealed_box.encrypt(plaintext.encode("utf-8"))
-              return base64.b64encode(encrypted).decode("utf-8")
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
 
-          def sha256_file(path):
-              h = hashlib.sha256()
-              with open(path, "rb") as fh:
-                  for chunk in iter(lambda: fh.read(65536), b""):
-                      h.update(chunk)
-              return h.digest()
+          token = os.environ["BOOTSTRAP_TOKEN"]
+          password = os.environ["BACKUP_PASSWORD"]
+          repo = os.environ["REPOSITORY"]
+          backup_path = os.path.join(
+              os.environ["RUNNER_TEMP"],
+              "sweet-chomp-release.keystore.enc"
+          )
 
-          def secure_delete(path):
-              if path and os.path.exists(path):
-                  try:
-                      size = os.path.getsize(path)
-                      with open(path, "r+b") as fh:
-                          fh.write(b"\x00" * size)
-                          fh.flush()
-                          os.fsync(fh.fileno())
-                  except OSError:
-                      pass
-                  try:
-                      os.remove(path)
-                  except OSError:
-                      pass
+          try:
+              with open(backup_path, "rb") as source:
+                  payload = source.read()
 
-          def main():
-              token = os.environ.get("BOOTSTRAP_SECRETS_TOKEN", "")
-              backup_password = os.environ.get("ANDROID_KEYSTORE_BACKUP_PASSWORD", "")
-              repo = os.environ.get("GITHUB_REPOSITORY", "")
-              alias = os.environ.get("KEYSTORE_ALIAS", "sweet-chomp")
-              ks_path = os.environ.get("KEYSTORE_PATH", "")
-              backup_enc_path = os.environ.get("BACKUP_ENC_PATH", "")
-              backup_verify_path = os.environ.get("BACKUP_VERIFY_PATH", "")
-              allow_overwrite = os.environ.get("ALLOW_OVERWRITE", "false").lower() == "true"
+              if not payload.startswith(MAGIC):
+                  raise RuntimeError("Encrypted backup format is invalid.")
 
-              if not token or not backup_password or not repo or not ks_path or not backup_enc_path or not backup_verify_path:
-                  print("Missing required runtime environment variables.", file=sys.stderr)
-                  sys.exit(1)
+              offset = len(MAGIC)
+              salt = payload[offset:offset + 16]
+              offset += 16
+              nonce = payload[offset:offset + SecretBox.NONCE_SIZE]
+              offset += SecretBox.NONCE_SIZE
+              ciphertext = payload[offset:]
 
-              if len(backup_password) < 16:
-                  print("Backup encryption password does not meet minimum length requirement (16 characters).", file=sys.stderr)
-                  sys.exit(1)
+              key = derive_key(password, salt)
+              archive_bytes = SecretBox(key).decrypt(ciphertext, nonce)
 
-              base_url = f"https://api.github.com/repos/{repo}/actions/secrets"
-
-              # Check existing secret names (never values) to prevent accidental rotation
-              existing_names = set()
-              page = 1
-              while True:
-                  status, data = api_request("GET", f"{base_url}?per_page=100&page={page}", token)
-                  if status != 200:
-                      print(f"Unable to list repository secrets (HTTP {status}).", file=sys.stderr)
-                      sys.exit(1)
-                  items = data.get("secrets", [])
-                  for item in items:
-                      name = item.get("name")
-                      if name:
-                          existing_names.add(name)
-                  if len(items) < 100:
-                      break
-                  page += 1
-
-              conflicts = [name for name in REQUIRED_SECRETS if name in existing_names]
-              if conflicts and not allow_overwrite:
-                  print(
-                      "Android signing secrets already exist: "
-                      + ", ".join(conflicts)
-                      + ". Aborting to protect your existing signing key. "
-                      + "Re-run with allow_overwrite checked only if you intentionally want to replace them.",
-                      file=sys.stderr,
+              with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as archive:
+                  metadata = json.loads(
+                      archive.read("metadata.json").decode("utf-8")
                   )
-                  sys.exit(1)
+                  keystore_bytes = archive.read("keystore.jks")
 
-              ks_password = generate_password(40)
-              key_password = generate_password(40)
+              if metadata.get("application_id") != APP_ID:
+                  raise RuntimeError("Application identity mismatch.")
+              if metadata.get("key_alias") != ALIAS:
+                  raise RuntimeError("Signing alias mismatch.")
+              if sha256(keystore_bytes) != metadata.get("keystore_sha256"):
+                  raise RuntimeError("Keystore checksum mismatch.")
 
-              # Enforce strict separation between backup encryption password and keystore/key passwords
-              if backup_password == ks_password or backup_password == key_password:
-                  print("Backup encryption password must be independent from the keystore and key passwords.", file=sys.stderr)
-                  sys.exit(1)
+              secrets_to_store = {
+                  "ANDROID_KEYSTORE_BASE64":
+                      base64.b64encode(keystore_bytes).decode("ascii"),
+                  "ANDROID_KEYSTORE_PASSWORD":
+                      metadata["keystore_password"],
+                  "ANDROID_KEY_ALIAS":
+                      metadata["key_alias"],
+                  "ANDROID_KEY_PASSWORD":
+                      metadata["key_password"],
+              }
 
-              success = False
-              try:
-                  # Pass passwords via environment variables so they never appear in argv
-                  keytool_env = os.environ.copy()
-                  keytool_env["KS_PASS"] = ks_password
-                  keytool_env["KEY_PASS"] = key_password
+              base_url = (
+                  f"https://api.github.com/repos/{repo}/actions/secrets"
+              )
 
-                  gen = subprocess.run(
-                      [
-                          "keytool",
-                          "-genkeypair",
-                          "-storetype",
-                          "JKS",
-                          "-keystore",
-                          ks_path,
-                          "-alias",
-                          alias,
-                          "-keyalg",
-                          "RSA",
-                          "-keysize",
-                          "2048",
-                          "-validity",
-                          "10000",
-                          "-dname",
-                          "CN=com.sweetchomp.evolution, OU=Mobile, O=Sweet Chomp Evolution, L=Global, S=Global, C=US",
-                          "-storepass:env",
-                          "KS_PASS",
-                          "-keypass:env",
-                          "KEY_PASS",
-                      ],
-                      env=keytool_env,
-                      capture_output=True,
-                      text=True,
-                      check=False,
+              status, public_data = api_request(
+                  "GET", f"{base_url}/public-key", token
+              )
+
+              if status != 200:
+                  raise RuntimeError("Unable to retrieve GitHub Actions public key.")
+
+              public_key = public.PublicKey(
+                  public_data["key"].encode("utf-8"),
+                  encoding.Base64Encoder()
+              )
+              sealed_box = public.SealedBox(public_key)
+
+              # GitHub Secrets API has no multi-secret transaction.
+              # The encrypted recovery artifact is already uploaded before this step.
+              for name, value in secrets_to_store.items():
+                  encrypted_value = base64.b64encode(
+                      sealed_box.encrypt(value.encode("utf-8"))
+                  ).decode("ascii")
+
+                  status, _ = api_request(
+                      "PUT",
+                      f"{base_url}/{name}",
+                      token,
+                      {
+                          "encrypted_value": encrypted_value,
+                          "key_id": public_data["key_id"],
+                      },
                   )
-                  if gen.returncode != 0 or not os.path.exists(ks_path):
-                      print("Failed to generate Android signing keystore.", file=sys.stderr)
-                      sys.exit(1)
 
-                  os.chmod(ks_path, 0o600)
-
-                  # Verify the generated keystore opens cleanly with the generated password and alias
-                  verify_orig = subprocess.run(
-                      [
-                          "keytool",
-                          "-list",
-                          "-keystore",
-                          ks_path,
-                          "-alias",
-                          alias,
-                          "-storepass:env",
-                          "KS_PASS",
-                      ],
-                      env=keytool_env,
-                      capture_output=True,
-                      text=True,
-                      check=False,
-                  )
-                  if verify_orig.returncode != 0:
-                      print("Generated keystore verification failed.", file=sys.stderr)
-                      sys.exit(1)
-
-                  # Create AES-256-CBC encrypted disaster-recovery backup with PBKDF2-SHA256
-                  enc_env = os.environ.copy()
-                  enc_env["BACKUP_PASS"] = backup_password
-
-                  enc = subprocess.run(
-                      [
-                          "openssl",
-                          "enc",
-                          "-aes-256-cbc",
-                          "-pbkdf2",
-                          "-iter",
-                          "600000",
-                          "-md",
-                          "sha256",
-                          "-salt",
-                          "-in",
-                          ks_path,
-                          "-out",
-                          backup_enc_path,
-                          "-pass",
-                          "env:BACKUP_PASS",
-                      ],
-                      env=enc_env,
-                      capture_output=True,
-                      text=True,
-                      check=False,
-                  )
-                  if enc.returncode != 0 or not os.path.exists(backup_enc_path) or os.path.getsize(backup_enc_path) == 0:
-                      print("Failed to create encrypted keystore backup.", file=sys.stderr)
-                      sys.exit(1)
-
-                  os.chmod(backup_enc_path, 0o600)
-
-                  # Round-trip decrypt backup to verify recoverability before storing secrets or uploading
-                  dec = subprocess.run(
-                      [
-                          "openssl",
-                          "enc",
-                          "-d",
-                          "-aes-256-cbc",
-                          "-pbkdf2",
-                          "-iter",
-                          "600000",
-                          "-md",
-                          "sha256",
-                          "-in",
-                          backup_enc_path,
-                          "-out",
-                          backup_verify_path,
-                          "-pass",
-                          "env:BACKUP_PASS",
-                      ],
-                      env=enc_env,
-                      capture_output=True,
-                      text=True,
-                      check=False,
-                  )
-                  if dec.returncode != 0 or not os.path.exists(backup_verify_path):
-                      print("Encrypted backup decryption verification failed.", file=sys.stderr)
-                      sys.exit(1)
-
-                  os.chmod(backup_verify_path, 0o600)
-
-                  if sha256_file(ks_path) != sha256_file(backup_verify_path):
-                      print("Recovered keystore integrity check failed (SHA-256 mismatch).", file=sys.stderr)
-                      sys.exit(1)
-
-                  # Verify recovered JKS opens cleanly with keytool
-                  verify_recovered = subprocess.run(
-                      [
-                          "keytool",
-                          "-list",
-                          "-keystore",
-                          backup_verify_path,
-                          "-alias",
-                          alias,
-                          "-storepass:env",
-                          "KS_PASS",
-                      ],
-                      env=keytool_env,
-                      capture_output=True,
-                      text=True,
-                      check=False,
-                  )
-                  if verify_recovered.returncode != 0:
-                      print("Recovered keystore keytool verification failed.", file=sys.stderr)
-                      sys.exit(1)
-
-                  print("Encrypted keystore backup created and verified (decryption + SHA-256 + keytool).")
-
-                  # Immediately securely delete the decrypted verification copy
-                  secure_delete(backup_verify_path)
-
-                  with open(ks_path, "rb") as fh:
-                      ks_b64 = base64.b64encode(fh.read()).decode("ascii")
-
-                  # Retrieve GitHub repository Actions public key
-                  status, pub_data = api_request("GET", f"{base_url}/public-key", token)
-                  if status != 200 or not pub_data.get("key") or not pub_data.get("key_id"):
-                      print("Unable to retrieve repository Actions public key.", file=sys.stderr)
-                      sys.exit(1)
-
-                  key_id = pub_data["key_id"]
-                  pub_key = pub_data["key"]
-
-                  secrets_to_store = {
-                      "ANDROID_KEYSTORE_BASE64": ks_b64,
-                      "ANDROID_KEYSTORE_PASSWORD": ks_password,
-                      "ANDROID_KEY_ALIAS": alias,
-                      "ANDROID_KEY_PASSWORD": key_password,
-                  }
-
-                  for name, value in secrets_to_store.items():
-                      encrypted_value = encrypt_secret(pub_key, value)
-                      put_status, _ = api_request(
-                          "PUT",
-                          f"{base_url}/{name}",
-                          token,
-                          {"encrypted_value": encrypted_value, "key_id": key_id},
+                  if status not in (201, 204):
+                      raise RuntimeError(
+                          f"Unable to store repository secret {name}."
                       )
-                      if put_status not in (201, 204):
-                          print(f"Failed to store secret {name} (HTTP {put_status}).", file=sys.stderr)
-                          sys.exit(1)
-                      print(f"Stored repository secret: {name} (HTTP {put_status})")
 
-                  success = True
-                  print("All four Android signing secrets were encrypted and stored successfully.")
-                  print("Next steps: download the encrypted backup artifact immediately (1-day retention), store it privately offline, and revoke/delete BOOTSTRAP_SECRETS_TOKEN.")
-              finally:
-                  # Always securely remove raw and verification JKS files immediately
-                  secure_delete(ks_path)
-                  secure_delete(backup_verify_path)
-                  if not success:
-                      # Never leave an encrypted backup for an aborted/incomplete initialization
-                      secure_delete(backup_enc_path)
+                  print(f"Stored repository secret: {name}")
 
-          if __name__ == "__main__":
-              try:
-                  main()
-              except Exception as exc:
-                  print(str(exc), file=sys.stderr)
-                  sys.exit(1)
+              print("All four Android signing secrets were stored.")
+              print("The encrypted recovery artifact was uploaded before secret creation.")
+
+          except Exception as exc:
+              print(
+                  "Secret storage did not complete. The encrypted recovery "
+                  "artifact should remain available for recovery.",
+                  file=sys.stderr,
+              )
+              print(str(exc), file=sys.stderr)
+              sys.exit(1)
           PY
 
-      - name: Upload encrypted keystore backup artifact (1-day retention)
-        uses: actions/upload-artifact@v4
-        with:
-          name: sweet-chomp-android-keystore-encrypted-backup
-          path: ${{ runner.temp }}/sweet-chomp-release.keystore.enc
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Securely clean up temporary files
+      - name: Remove temporary files
         if: always()
         run: |
-          for TMP_FILE in \
-            "${RUNNER_TEMP}/sweet-chomp-release.keystore" \
-            "${RUNNER_TEMP}/sweet-chomp-verify.keystore" \
-            "${RUNNER_TEMP}/sweet-chomp-release.keystore.enc"; do
-            if [ -f "$TMP_FILE" ]; then
-              shred -u "$TMP_FILE" 2>/dev/null || rm -f "$TMP_FILE"
-            fi
-          done
-          rm -rf "${RUNNER_TEMP}/pynacl-venv"
+          rm -f \
+            "${RUNNER_TEMP}/sweet-chomp-release.jks" \
+            "${RUNNER_TEMP}/sweet-chomp-verify.jks" \
+            "${RUNNER_TEMP}/sweet-chomp-verify.csr" \
+            "${RUNNER_TEMP}/sweet-chomp-release.keystore.enc"
