@@ -77,30 +77,106 @@ jobs:
           name: sweet-chomp-evolution-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Decode Release Keystore
+      - name: Validate Release Signing Secrets
         if: ${{ inputs.build_type == 'release' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Missing ANDROID_KEYSTORE_BASE64 secret for signed release APK."
+          MISSING=0
+          for VAR in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!VAR}" ]; then
+              echo "Missing required signing secret: $VAR"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "Run the 'Initialize Android Release Signing' workflow once before building a signed Release APK."
             exit 1
           fi
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          echo "All four Android signing secrets are present."
+
+      - name: Decode Release Keystore & Verify Alias
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          KS_PATH="${RUNNER_TEMP}/sweet-chomp-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          if [ ! -s "$KS_PATH" ]; then
+            echo "Decoded keystore file is empty."
+            exit 1
+          fi
+          keytool -list -keystore "$KS_PATH" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD > /dev/null
+          echo "Temporary keystore decoded and verified."
+
+      - name: Write Gradle Release Signing Init Script
+        if: ${{ inputs.build_type == 'release' }}
+        run: |
+          cat <<'EOF' > "${RUNNER_TEMP}/signing-init.gradle"
+          allprojects {
+              plugins.withId('com.android.application') {
+                  def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
+                  def ksPass = System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                  def ksAlias = System.getenv('ANDROID_KEY_ALIAS')
+                  def keyPass = System.getenv('ANDROID_KEY_PASSWORD')
+                  if (ksPath && ksPass && ksAlias && keyPass) {
+                      def releaseSigning = android.signingConfigs.maybeCreate('release')
+                      releaseSigning.storeFile = file(ksPath)
+                      releaseSigning.storePassword = ksPass
+                      releaseSigning.keyAlias = ksAlias
+                      releaseSigning.keyPassword = keyPass
+                      android.buildTypes.getByName('release').signingConfig = releaseSigning
+                  }
+              }
+          }
+          EOF
 
       - name: Build Signed Release APK
         if: ${{ inputs.build_type == 'release' }}
         working-directory: android
         env:
-          ANDROID_KEYSTORE_PATH: release.keystore
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/sweet-chomp-release.keystore
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease
+        run: ./gradlew --init-script "${RUNNER_TEMP}/signing-init.gradle" assembleRelease
+
+      - name: Verify Signed Release APK
+        if: ${{ inputs.build_type == 'release' }}
+        run: |
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Signed release APK not found at $APK_PATH (refusing to upload an unsigned APK)."
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner tool not found under Android SDK build-tools."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          echo "Verified signed Release APK successfully."
+          sha256sum "$APK_PATH"
 
       - name: Upload Signed Release APK Artifact
         if: ${{ inputs.build_type == 'release' }}
         uses: actions/upload-artifact@v4
         with:
           name: sweet-chomp-evolution-release-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Clean up temporary signing files
+        if: always() && inputs.build_type == 'release'
+        run: |
+          if [ -f "${RUNNER_TEMP}/sweet-chomp-release.keystore" ]; then
+            shred -u "${RUNNER_TEMP}/sweet-chomp-release.keystore" 2>/dev/null || rm -f "${RUNNER_TEMP}/sweet-chomp-release.keystore"
+          fi
+          rm -f "${RUNNER_TEMP}/signing-init.gradle"

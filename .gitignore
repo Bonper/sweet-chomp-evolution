@@ -13,6 +13,7 @@ coverage/
 
 # Android Build & Signing Keys
 *.keystore
+*.keystore.enc
 *.jks
 *.p12
 android/.gradle/
