@@ -1,0 +1,27 @@
+# Dependencies & Build Outputs
+node_modules/
+build/
+dist/
+coverage/
+*.zip
+*.tar.gz
+
+# Local Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Android Build & Signing Keys
+*.keystore
+*.jks
+*.p12
+android/.gradle/
+android/app/build/
+android/app/release.keystore
+android/local.properties
+
+# Logs & OS Metadata
+.DS_Store
+Thumbs.db
+*.log
+.aistudio/

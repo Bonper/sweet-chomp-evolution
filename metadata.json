@@ -1,0 +1,6 @@
+{
+  "name": "Sweet Chomp Evolution",
+  "description": "Eat. Grow. Evolve. Guide adorable monsters across five confectionary worlds, devour treats, dodge hazards, and unlock 18 original monster evolutions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
