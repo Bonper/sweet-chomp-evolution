@@ -3,6 +3,13 @@ import {LEVELS} from '../data/levels';
 import {FAMILY_IDS, getFamilyLine, MONSTERS} from '../data/monsters';
 import {WORLDS} from '../data/worlds';
 import {getTranslations} from '../i18n/translations';
+import {
+  ADMOB_PRODUCTION_IDS,
+  ADMOB_REWARD_CONFIG,
+  ADMOB_TEST_IDS,
+  resolveAdMobRuntimeConfig,
+} from '../config/admobConfig';
+import {CapacitorAdMobAdapter, type AdMobPluginLike} from '../services/adAdapters';
 import {AdService, type AdProviderAdapter} from '../services/adService';
 import {detectDeviceFromEnv} from '../services/deviceService';
 import {
@@ -305,5 +312,193 @@ describe('Advertising Safety & Callback Handling', () => {
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 10_000)).shown).toBe(
       false,
     );
+  });
+});
+
+describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
+  const createMockPlugin = (
+    handlers: Partial<AdMobPluginLike> & {
+      listeners?: Map<string, Array<(data?: unknown) => void>>;
+      removedCount?: {value: number};
+    } = {},
+  ) => {
+    const listeners = handlers.listeners ?? new Map<string, Array<(data?: unknown) => void>>();
+    const removedCount = handlers.removedCount ?? {value: 0};
+    const emit = (event: string, data?: unknown) => {
+      for (const cb of listeners.get(event) ?? []) cb(data);
+    };
+
+    const plugin: AdMobPluginLike = {
+      initialize: handlers.initialize ?? (async () => {}),
+      requestConsentInfo:
+        handlers.requestConsentInfo ??
+        (async () => ({
+          status: 'OBTAINED',
+          isConsentFormAvailable: false,
+          canRequestAds: true,
+          privacyOptionsRequirementStatus: 'NOT_REQUIRED',
+        })),
+      showConsentForm: handlers.showConsentForm ?? (async () => ({status: 'OBTAINED', canRequestAds: true})),
+      showPrivacyOptionsForm: handlers.showPrivacyOptionsForm ?? (async () => {}),
+      prepareRewardVideoAd: handlers.prepareRewardVideoAd ?? (async () => ({})),
+      showRewardVideoAd: handlers.showRewardVideoAd ?? (async () => ({type: 'Revive', amount: 1})),
+      addListener: async (eventName, cb) => {
+        const list = listeners.get(eventName) ?? [];
+        list.push(cb);
+        listeners.set(eventName, list);
+        return {
+          remove: async () => {
+            removedCount.value += 1;
+          },
+        };
+      },
+    };
+
+    return {plugin, emit, removedCount};
+  };
+
+  it('defaults strictly to Google official test IDs and requires double opt-in for production IDs', () => {
+    const def = resolveAdMobRuntimeConfig({});
+    expect(def.isTesting).toBe(true);
+    expect(def.adFormat).toBe('rewarded');
+    expect(def.appId).toBe(ADMOB_TEST_IDS.appId);
+    expect(def.rewardedAdUnitId).toBe(ADMOB_TEST_IDS.rewardedAdUnitId);
+    expect(def.rewardItem).toBe(ADMOB_REWARD_CONFIG.item);
+    expect(def.rewardAmount).toBe(ADMOB_REWARD_CONFIG.amount);
+
+    // Setting only VITE_AD_TEST_MODE="false" still keeps test IDs safely active.
+    const partial = resolveAdMobRuntimeConfig({VITE_AD_TEST_MODE: 'false'});
+    expect(partial.isTesting).toBe(true);
+    expect(partial.rewardedAdUnitId).toBe(ADMOB_TEST_IDS.rewardedAdUnitId);
+
+    const prod = resolveAdMobRuntimeConfig({
+      VITE_AD_TEST_MODE: 'false',
+      VITE_ADMOB_ENABLE_PRODUCTION: 'true',
+    });
+    expect(prod.isTesting).toBe(false);
+    expect(prod.appId).toBe(ADMOB_PRODUCTION_IDS.appId);
+    expect(prod.rewardedAdUnitId).toBe(ADMOB_PRODUCTION_IDS.rewardedAdUnitId);
+  });
+
+  it('never initializes or invokes native AdMob outside native Android', async () => {
+    let loaderCalled = false;
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => false,
+      pluginLoader: async () => {
+        loaderCalled = true;
+        return createMockPlugin().plugin;
+      },
+    });
+
+    expect(adapter.isAvailable()).toBe(false);
+    await adapter.initialize();
+    const res = await adapter.showRewarded('rewarded_continue', true);
+    expect(loaderCalled).toBe(false);
+    expect(res.shown).toBe(false);
+    expect(res.rewarded).toBe(false);
+  });
+
+  it('grants at most one verified reward even if duplicate Rewarded callbacks fire, and cleans up listeners', async () => {
+    const mock = createMockPlugin({
+      showRewardVideoAd: async () => {
+        mock.emit('onRewardedVideoAdShowed');
+        mock.emit('onRewardedVideoAdReward', {type: 'Revive', amount: 1});
+        mock.emit('onRewardedVideoAdReward', {type: 'Revive', amount: 1});
+        mock.emit('onRewardedVideoAdDismissed');
+        return {type: 'Revive', amount: 1};
+      },
+    });
+
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => mock.plugin,
+      loadTimeoutMs: 500,
+      dismissFallbackMs: 200,
+    });
+
+    await adapter.initialize();
+    const res = await adapter.showRewarded('rewarded_continue', true);
+    expect(res.shown).toBe(true);
+    expect(res.rewarded).toBe(true);
+    expect(mock.removedCount.value).toBe(5);
+  });
+
+  it('never grants a reward when ad is closed early, fails to load, or fails to show', async () => {
+    const skippedMock = createMockPlugin({
+      showRewardVideoAd: async () => {
+        skippedMock.emit('onRewardedVideoAdShowed');
+        skippedMock.emit('onRewardedVideoAdDismissed');
+        throw {code: 'REWARDED_AD_CANCELLED', message: 'closed'};
+      },
+    });
+    const skippedAdapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => skippedMock.plugin,
+      loadTimeoutMs: 500,
+    });
+    const skippedRes = await skippedAdapter.showRewarded('rewarded_continue', true);
+    expect(skippedRes.rewarded).toBe(false);
+    expect(skippedRes.reason).toBe('skipped');
+
+    const failLoadMock = createMockPlugin({
+      prepareRewardVideoAd: async () => {
+        failLoadMock.emit('onRewardedVideoAdFailedToLoad', {code: 3, message: 'No fill'});
+        throw new Error('No fill');
+      },
+    });
+    const failLoadAdapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => failLoadMock.plugin,
+      loadTimeoutMs: 500,
+    });
+    const failRes = await failLoadAdapter.showRewarded('rewarded_continue', true);
+    expect(failRes.rewarded).toBe(false);
+    expect(failRes.shown).toBe(false);
+  });
+
+  it('blocks ads when user chooses essential_only even if UMP allows requests, and prevents concurrent calls', async () => {
+    const mock = createMockPlugin({
+      showRewardVideoAd: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        mock.emit('onRewardedVideoAdShowed');
+        mock.emit('onRewardedVideoAdReward', {type: 'Revive', amount: 1});
+        mock.emit('onRewardedVideoAdDismissed');
+        return {type: 'Revive', amount: 1};
+      },
+    });
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => mock.plugin,
+      loadTimeoutMs: 500,
+    });
+    await adapter.initialize();
+
+    const service = new AdService(
+      {
+        provider: 'admob',
+        testMode: true,
+        admobAppId: ADMOB_TEST_IDS.appId,
+        admobRewardedId: ADMOB_TEST_IDS.rewardedAdUnitId,
+        interstitialCooldownMs: 120_000,
+        minLevelsBetweenInterstitials: 2,
+      },
+      adapter,
+    );
+
+    // Explicit opt-out blocks even when UMP canRequestAds is true.
+    service.setConsentStatus('essential_only');
+    const optedOut = await service.showRewarded('rewarded_continue');
+    expect(optedOut.rewarded).toBe(false);
+    expect(optedOut.reason).toBe('consent_required');
+
+    // When not opted out and UMP allows ads, concurrent duplicate taps are blocked by mutex.
+    service.setConsentStatus('unknown');
+    const [first, second] = await Promise.all([
+      service.showRewarded('rewarded_continue'),
+      service.showRewarded('rewarded_continue'),
+    ]);
+    expect(first.rewarded).toBe(true);
+    expect(second.rewarded).toBe(false);
+    expect(second.reason).toBe('in_progress');
   });
 });

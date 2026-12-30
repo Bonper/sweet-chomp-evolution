@@ -1,4 +1,11 @@
-import type {AdPlacement, AdProviderAdapter, AdShowResult} from './adService';
+import {ADMOB_TEST_IDS} from '../config/admobConfig';
+import type {
+  AdPlacement,
+  AdProviderAdapter,
+  AdShowResult,
+  ExternalConsentState,
+} from './adService';
+import {detectNativeCapacitorPlatform, type CapacitorRuntimeLike} from './deviceService';
 
 /**
  * Integration interface for approved web advertising SDKs (e.g., Google AdSense /
@@ -49,66 +56,417 @@ export class WebAdAdapter implements AdProviderAdapter {
   }
 }
 
+export interface PluginListenerHandleLike {
+  remove: () => Promise<void>;
+}
+
+export interface AdMobRewardEventLike {
+  type?: string;
+  amount?: number;
+}
+
+export interface AdMobConsentInfoLike {
+  status?: string;
+  isConsentFormAvailable?: boolean;
+  canRequestAds?: boolean;
+  privacyOptionsRequirementStatus?: string;
+}
+
+export interface AdMobPluginLike {
+  initialize: (options?: {
+    initializeForTesting?: boolean;
+    coarseLocationCollectionEnabled?: boolean;
+    tagForChildDirectedTreatment?: boolean;
+    tagForUnderAgeOfConsent?: boolean;
+    maxAdContentRating?: string;
+  }) => Promise<void>;
+  requestConsentInfo: (options?: {tagForUnderAgeOfConsent?: boolean}) => Promise<AdMobConsentInfoLike>;
+  showConsentForm: () => Promise<AdMobConsentInfoLike>;
+  showPrivacyOptionsForm: () => Promise<void>;
+  prepareRewardVideoAd: (options: {
+    adId: string;
+    isTesting?: boolean;
+    npa?: boolean;
+    immersiveMode?: boolean;
+  }) => Promise<unknown>;
+  showRewardVideoAd: (options?: {adId?: string}) => Promise<AdMobRewardEventLike | null>;
+  addListener: (
+    eventName: string,
+    listenerFunc: (data?: unknown) => void,
+  ) => Promise<PluginListenerHandleLike>;
+}
+
+export interface AdMobAdapterOptions {
+  rewardedAdUnitId?: string;
+  isTesting?: boolean;
+  loadTimeoutMs?: number;
+  dismissFallbackMs?: number;
+  /** Optional injection hooks for automated unit testing without native runtime. */
+  pluginLoader?: () => Promise<AdMobPluginLike>;
+  isNativeAndroidOverride?: () => boolean;
+}
+
+// Event names match @capacitor-community/admob v9 RewardAdPluginEvents enum values.
+const REWARD_EVENTS = {
+  loaded: 'onRewardedVideoAdLoaded',
+  failedToLoad: 'onRewardedVideoAdFailedToLoad',
+  showed: 'onRewardedVideoAdShowed',
+  failedToShow: 'onRewardedVideoAdFailedToShow',
+  dismissed: 'onRewardedVideoAdDismissed',
+  rewarded: 'onRewardedVideoAdReward',
+} as const;
+
+const DEFAULT_LOAD_TIMEOUT_MS = 15_000;
+const DEFAULT_DISMISS_FALLBACK_MS = 1_500;
+
+export function isNativeAndroidRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as unknown as {Capacitor?: CapacitorRuntimeLike}).Capacitor ?? null;
+  const detected = detectNativeCapacitorPlatform(cap);
+  return detected.isNative && detected.platform === 'android';
+}
+
+async function defaultLoadAdMobPlugin(): Promise<AdMobPluginLike> {
+  // Dynamically imported strictly on native Android so web/iOS/desktop never invoke native AdMob SDK.
+  const mod = await import('@capacitor-community/admob');
+  return mod.AdMob as unknown as AdMobPluginLike;
+}
+
 /**
- * Integration interface for Google AdMob via Capacitor (@capacitor-community/admob).
- * Activates only inside a native Capacitor Android build where the plugin and real/test
- * AdMob IDs are installed and configured.
+ * Google AdMob adapter for Capacitor Android (@capacitor-community/admob v9).
+ *
+ * Uses the STANDARD Rewarded ad format (NOT Rewarded Interstitial).
+ * Strictly inactive on Android browsers, iPhone/iPad, and desktop browsers.
  */
 export class CapacitorAdMobAdapter implements AdProviderAdapter {
   public readonly id = 'admob' as const;
 
-  private getPlugin(): {
-    showBanner?: (opts: unknown) => Promise<void>;
-    hideBanner?: () => Promise<void>;
-    prepareInterstitial?: (opts: unknown) => Promise<void>;
-    showInterstitial?: () => Promise<void>;
-    prepareRewardVideoAd?: (opts: unknown) => Promise<void>;
-    showRewardVideoAd?: () => Promise<{type?: string; amount?: number} | null>;
-  } | null {
-    if (typeof window === 'undefined') return null;
-    const cap = (window as unknown as {
-      Capacitor?: {isNativePlatform?: () => boolean; Plugins?: Record<string, unknown>};
-    }).Capacitor;
-    if (!cap?.isNativePlatform?.()) return null;
-    return (cap.Plugins?.AdMob as ReturnType<CapacitorAdMobAdapter['getPlugin']>) ?? null;
+  private readonly rewardedAdUnitId: string;
+  private readonly isTesting: boolean;
+  private readonly loadTimeoutMs: number;
+  private readonly dismissFallbackMs: number;
+  private readonly pluginLoader: () => Promise<AdMobPluginLike>;
+  private readonly checkNativeAndroid: () => boolean;
+
+  private plugin: AdMobPluginLike | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private inFlight = false;
+  private consentState: ExternalConsentState = {
+    checked: false,
+    canRequestAds: false,
+    privacyOptionsRequired: false,
+  };
+  private preferNonPersonalizedAds = true;
+
+  constructor(options: AdMobAdapterOptions = {}) {
+    this.isTesting = options.isTesting ?? true;
+    this.rewardedAdUnitId = options.rewardedAdUnitId || ADMOB_TEST_IDS.rewardedAdUnitId;
+    this.loadTimeoutMs = options.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
+    this.dismissFallbackMs = options.dismissFallbackMs ?? DEFAULT_DISMISS_FALLBACK_MS;
+    this.pluginLoader = options.pluginLoader ?? defaultLoadAdMobPlugin;
+    this.checkNativeAndroid = options.isNativeAndroidOverride ?? isNativeAndroidRuntime;
   }
 
   public isAvailable(): boolean {
-    return this.getPlugin() !== null;
+    return this.checkNativeAndroid();
   }
 
-  public async showBanner(_placement: AdPlacement, testMode: boolean): Promise<boolean> {
-    const plugin = this.getPlugin();
-    if (!plugin?.showBanner) return false;
-    await plugin.showBanner({isTesting: testMode, position: 'BOTTOM_CENTER'});
-    return true;
+  public getExternalConsentState(): ExternalConsentState {
+    return {...this.consentState};
+  }
+
+  public async initialize(): Promise<void> {
+    if (!this.checkNativeAndroid()) return;
+    if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      try {
+        const plugin = await this.pluginLoader();
+        this.plugin = plugin;
+
+        await plugin.initialize({
+          initializeForTesting: this.isTesting,
+          coarseLocationCollectionEnabled: false,
+          tagForChildDirectedTreatment: false,
+          tagForUnderAgeOfConsent: false,
+          maxAdContentRating: 'General',
+        });
+        this.initialized = true;
+
+        await this.refreshUmpConsent(plugin);
+      } catch {
+        this.initialized = false;
+        this.consentState = {
+          checked: true,
+          canRequestAds: false,
+          privacyOptionsRequired: false,
+        };
+      } finally {
+        this.initPromise = null;
+      }
+    })();
+
+    return this.initPromise;
+  }
+
+  private async refreshUmpConsent(plugin: AdMobPluginLike): Promise<void> {
+    try {
+      let info = await plugin.requestConsentInfo({tagForUnderAgeOfConsent: false});
+
+      if (info?.status === 'REQUIRED' && info?.isConsentFormAvailable) {
+        info = await plugin.showConsentForm();
+      }
+
+      const canRequest = Boolean(info?.canRequestAds);
+      const privacyRequired = info?.privacyOptionsRequirementStatus === 'REQUIRED';
+
+      this.consentState = {
+        checked: true,
+        canRequestAds: canRequest,
+        privacyOptionsRequired: privacyRequired,
+      };
+      // Default to non-personalized ads unless UMP explicitly reports full obtained consent.
+      this.preferNonPersonalizedAds = info?.status !== 'OBTAINED';
+    } catch {
+      // Fail closed for privacy compliance when consent info cannot be verified.
+      this.consentState = {
+        checked: true,
+        canRequestAds: false,
+        privacyOptionsRequired: false,
+      };
+      this.preferNonPersonalizedAds = true;
+    }
+  }
+
+  public async showPrivacyOptionsForm(): Promise<boolean> {
+    if (!this.checkNativeAndroid()) return false;
+    try {
+      await this.initialize();
+      if (!this.plugin) return false;
+      await this.plugin.showPrivacyOptionsForm();
+      await this.refreshUmpConsent(this.plugin);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async showBanner(_placement: AdPlacement, _testMode: boolean): Promise<boolean> {
+    // Banner ads are intentionally not enabled; only voluntary standard Rewarded ads are used.
+    return false;
   }
 
   public async hideBanner(): Promise<void> {
-    const plugin = this.getPlugin();
-    await plugin?.hideBanner?.();
+    // No-op while banners are unused.
   }
 
-  public async showInterstitial(_placement: AdPlacement, testMode: boolean): Promise<AdShowResult> {
-    const plugin = this.getPlugin();
-    if (!plugin?.prepareInterstitial || !plugin?.showInterstitial) {
-      return {shown: false, rewarded: false, reason: 'provider_unavailable', message: 'AdMob plugin not ready.'};
-    }
-    await plugin.prepareInterstitial({isTesting: testMode});
-    await plugin.showInterstitial();
-    return {shown: true, rewarded: false, message: 'Interstitial completed.'};
+  public async showInterstitial(_placement: AdPlacement, _testMode: boolean): Promise<AdShowResult> {
+    // Intentionally disabled: the configured AdMob unit is a standard Rewarded unit, not Interstitial.
+    return {
+      shown: false,
+      rewarded: false,
+      reason: 'disabled',
+      message: 'Interstitial ads are not configured for this build.',
+    };
   }
 
   public async showRewarded(_placement: AdPlacement, testMode: boolean): Promise<AdShowResult> {
-    const plugin = this.getPlugin();
-    if (!plugin?.prepareRewardVideoAd || !plugin?.showRewardVideoAd) {
-      return {shown: false, rewarded: false, reason: 'provider_unavailable', message: 'AdMob rewarded plugin not ready.'};
+    if (!this.checkNativeAndroid()) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'provider_unavailable',
+        message: 'Rewarded ads are only available in the EvoBites Android app.',
+      };
     }
-    await plugin.prepareRewardVideoAd({isTesting: testMode});
-    const reward = await plugin.showRewardVideoAd();
-    if (reward && (reward.amount ?? 0) > 0) {
-      return {shown: true, rewarded: true, message: 'Verified AdMob reward received.'};
+
+    if (this.inFlight) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'in_progress',
+        message: 'An ad is already loading. Please wait a moment.',
+      };
     }
-    return {shown: true, rewarded: false, reason: 'skipped', message: 'Ad closed before reward earned.'};
+
+    this.inFlight = true;
+    const handles: PluginListenerHandleLike[] = [];
+    let loadTimer: ReturnType<typeof setTimeout> | null = null;
+    let dismissTimer: ReturnType<typeof setTimeout> | null = null;
+
+    try {
+      await this.initialize();
+      const plugin = this.plugin;
+      if (!this.initialized || !plugin) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'provider_unavailable',
+          message: 'No ad is available right now. Please try again later.',
+        };
+      }
+
+      if (!this.consentState.canRequestAds) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'consent_required',
+          message: 'Ad consent is required before playing an optional ad.',
+        };
+      }
+
+      const adId = this.isTesting || testMode ? ADMOB_TEST_IDS.rewardedAdUnitId : this.rewardedAdUnitId;
+      const useTesting = this.isTesting || testMode;
+
+      let settled = false;
+      let rewardEarned = false;
+      let adShown = false;
+
+      const resultPromise = new Promise<AdShowResult>((resolve) => {
+        const settle = (result: AdShowResult) => {
+          if (settled) return;
+          settled = true;
+          if (loadTimer) {
+            clearTimeout(loadTimer);
+            loadTimer = null;
+          }
+          if (dismissTimer) {
+            clearTimeout(dismissTimer);
+            dismissTimer = null;
+          }
+          resolve(result);
+        };
+
+        const register = async () => {
+          handles.push(
+            await plugin.addListener(REWARD_EVENTS.showed, () => {
+              adShown = true;
+              if (loadTimer) {
+                clearTimeout(loadTimer);
+                loadTimer = null;
+              }
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(REWARD_EVENTS.rewarded, (data) => {
+              const reward = data as AdMobRewardEventLike | undefined;
+              // Guard against duplicate reward callbacks: flip true at most once per ad view.
+              if (!rewardEarned && (reward?.amount ?? 0) > 0) {
+                rewardEarned = true;
+              }
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(REWARD_EVENTS.dismissed, () => {
+              if (rewardEarned) {
+                settle({
+                  shown: true,
+                  rewarded: true,
+                  message: 'Verified AdMob reward received.',
+                });
+              } else {
+                settle({
+                  shown: adShown,
+                  rewarded: false,
+                  reason: 'skipped',
+                  message: 'Ad was closed before completion, so no revive was granted.',
+                });
+              }
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(REWARD_EVENTS.failedToLoad, () => {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'provider_unavailable',
+                message: 'No ad is available right now. Please try again later.',
+              });
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(REWARD_EVENTS.failedToShow, () => {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'failed',
+                message: 'Unable to play the ad right now. Please try again later.',
+              });
+            }),
+          );
+        };
+
+        loadTimer = setTimeout(() => {
+          settle({
+            shown: false,
+            rewarded: false,
+            reason: 'provider_unavailable',
+            message: 'Ad took too long to load. Please try again later.',
+          });
+        }, this.loadTimeoutMs);
+
+        register()
+          .then(async () => {
+            if (settled) return;
+            await plugin.prepareRewardVideoAd({
+              adId,
+              isTesting: useTesting,
+              npa: this.preferNonPersonalizedAds,
+              immersiveMode: true,
+            });
+            if (settled) return;
+
+            const rewardItem = await plugin.showRewardVideoAd({adId});
+            // In @capacitor-community/admob v9, showRewardVideoAd resolves on user earned reward
+            // before Dismissed fires. Record reward idempotently and allow Dismissed to finish cleanly.
+            if (!rewardEarned && (rewardItem?.amount ?? 0) > 0) {
+              rewardEarned = true;
+            }
+            if (rewardEarned && !settled) {
+              dismissTimer = setTimeout(() => {
+                settle({
+                  shown: true,
+                  rewarded: true,
+                  message: 'Verified AdMob reward received.',
+                });
+              }, this.dismissFallbackMs);
+            }
+          })
+          .catch((err: unknown) => {
+            const errCode =
+              typeof err === 'object' && err !== null && 'code' in err
+                ? String((err as {code?: unknown}).code ?? '')
+                : '';
+            if (errCode === 'REWARDED_AD_CANCELLED') {
+              settle({
+                shown: adShown,
+                rewarded: false,
+                reason: 'skipped',
+                message: 'Ad was closed before completion, so no revive was granted.',
+              });
+              return;
+            }
+            settle({
+              shown: false,
+              rewarded: false,
+              reason: 'failed',
+              message: 'No ad is available right now. Please try again later.',
+            });
+          });
+      });
+
+      return await resultPromise;
+    } finally {
+      if (loadTimer) clearTimeout(loadTimer);
+      if (dismissTimer) clearTimeout(dismissTimer);
+      await Promise.allSettled(handles.map((handle) => handle.remove()));
+      this.inFlight = false;
+    }
   }
 }

@@ -25,7 +25,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
 
       - name: Setup Java 21
@@ -46,7 +46,8 @@ jobs:
         run: npm run build
         env:
           VITE_AD_PROVIDER: ${{ vars.VITE_AD_PROVIDER || 'disabled' }}
-          VITE_AD_TEST_MODE: ${{ vars.VITE_AD_TEST_MODE || 'true' }}
+          VITE_AD_TEST_MODE: ${{ (inputs.build_type == 'release' && vars.VITE_AD_TEST_MODE == 'false') && 'false' || 'true' }}
+          VITE_ADMOB_ENABLE_PRODUCTION: ${{ (inputs.build_type == 'release' && vars.VITE_ADMOB_ENABLE_PRODUCTION == 'true') && 'true' || 'false' }}
           VITE_WEB_AD_PUBLISHER_ID: ${{ secrets.VITE_WEB_AD_PUBLISHER_ID }}
           VITE_ADMOB_APP_ID: ${{ secrets.VITE_ADMOB_APP_ID }}
           VITE_ADMOB_TEST_BANNER_ID: ${{ secrets.VITE_ADMOB_TEST_BANNER_ID }}
@@ -58,16 +59,22 @@ jobs:
 
       - name: Install Capacitor CLI & Android platform
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/core@9.2.1 @capacitor/cli@9.2.1 @capacitor/android@9.2.1
           if [ ! -f android/gradlew ]; then
             rm -rf android
             npx cap add android
           fi
           npx cap sync android
 
+      - name: Configure & Verify AdMob Android Manifest and Gradle
+        run: node scripts/configure-android-admob.mjs android
+
       - name: Build Debug APK
         if: ${{ inputs.build_type != 'release' }}
         working-directory: android
+        env:
+          # Always use Google's official test App ID for debug / first test APKs.
+          ADMOB_APP_ID: "ca-app-pub-3940256099942544~3347511713"
         run: ./gradlew assembleDebug
 
       - name: Upload Debug APK Artifact
@@ -145,6 +152,8 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # Defaults to Google's official test App ID unless production double opt-in is explicitly enabled.
+          ADMOB_APP_ID: ${{ (vars.VITE_AD_TEST_MODE == 'false' && vars.VITE_ADMOB_ENABLE_PRODUCTION == 'true' && secrets.ADMOB_APP_ID) || 'ca-app-pub-3940256099942544~3347511713' }}
         run: ./gradlew --init-script "${RUNNER_TEMP}/signing-init.gradle" assembleRelease
 
       - name: Verify Signed Release APK

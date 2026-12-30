@@ -220,6 +220,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {t.settings.essentialOnly}
           </button>
 
+          {device.isNativeAndroid && adService.isPrivacyOptionsRequired() && (
+            <button
+              type="button"
+              onClick={() => {
+                void adService.openPrivacyOptionsForm();
+              }}
+              className="min-h-[44px] rounded-xl border border-[#2A1F3D]/15 bg-white px-4 text-xs font-bold text-[#2A1F3D] transition hover:bg-[#FFF8F1]"
+            >
+              {t.settings.privacyOptions}
+            </button>
+          )}
+
           <div
             role="group"
             aria-label={t.settings.languageLabel}

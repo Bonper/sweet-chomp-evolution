@@ -139,6 +139,7 @@ export interface Translations {
     resetButton: string;
     cancel: string;
     confirmReset: string;
+    privacyOptions: string;
   };
   hud: {
     goal: string;
@@ -165,6 +166,10 @@ export interface Translations {
     doubleBonusApplied: string;
     optionalDouble: string;
     optionalContinue: string;
+    optionalContinueHint: string;
+    adLoading: string;
+    reviveUsed: string;
+    reviveGranted: string;
     nextLevel: string;
     playAgain: string;
     tryAgain: string;
@@ -361,6 +366,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       resetButton: 'Reset Data',
       cancel: 'Cancel',
       confirmReset: 'Confirm Reset',
+      privacyOptions: 'Privacy Options',
     },
     hud: {
       goal: 'Goal',
@@ -386,7 +392,11 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       newEvolution: 'New Evolution Discovered',
       doubleBonusApplied: 'Double Coins Bonus Applied',
       optionalDouble: 'Double Coins Bonus',
-      optionalContinue: 'Continue With Extra Lives',
+      optionalContinue: 'Watch Ad for 1 Revive',
+      optionalContinueHint: 'Optional: watch one short ad to receive 1 revive and continue this run.',
+      adLoading: 'Loading ad...',
+      reviveUsed: 'Revive already used for this run.',
+      reviveGranted: '1 revive granted! Keep playing!',
       nextLevel: 'Next Level',
       playAgain: 'Play Again',
       tryAgain: 'Try Again',
@@ -582,6 +592,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       resetButton: 'Đặt lại',
       cancel: 'Hủy',
       confirmReset: 'Xác nhận xóa',
+      privacyOptions: 'Tùy chọn quyền riêng tư',
     },
     hud: {
       goal: 'Mục tiêu',
@@ -607,7 +618,11 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       newEvolution: 'Khám phá tiến hóa mới',
       doubleBonusApplied: 'Đã áp dụng nhân đôi xu',
       optionalDouble: 'Nhân đôi xu thưởng',
-      optionalContinue: 'Tiếp tục với thêm mạng',
+      optionalContinue: 'Xem quảng cáo nhận 1 hồi sinh',
+      optionalContinueHint: 'Tùy chọn: xem 1 quảng cáo ngắn để nhận 1 lần hồi sinh và tiếp tục màn chơi.',
+      adLoading: 'Đang tải quảng cáo...',
+      reviveUsed: 'Bạn đã dùng hồi sinh trong lượt này.',
+      reviveGranted: 'Đã nhận 1 hồi sinh! Tiếp tục nào!',
       nextLevel: 'Màn tiếp theo',
       playAgain: 'Chơi lại',
       tryAgain: 'Thử lại',

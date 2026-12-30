@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Coins,
   Heart,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
@@ -89,7 +90,10 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
   const [evoToast, setEvoToast] = useState<MonsterDefinition | null>(null);
   const [outcome, setOutcome] = useState<FinalizedLevelOutcome | null>(null);
   const [adMessage, setAdMessage] = useState<string | null>(null);
+  const [adLoading, setAdLoading] = useState(false);
   const [bonusClaimed, setBonusClaimed] = useState(false);
+  const [reviveUsedThisRun, setReviveUsedThisRun] = useState(false);
+  const reviveGrantedRef = useRef(false);
 
   const world = getWorldById(level.worldId);
 
@@ -100,7 +104,10 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
     setOutcome(null);
     setEvoToast(null);
     setAdMessage(null);
+    setAdLoading(false);
     setBonusClaimed(false);
+    setReviveUsedThisRun(false);
+    reviveGrantedRef.current = false;
 
     const handle = createSweetChompGame(parent, {
       level,
@@ -158,25 +165,42 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
   };
 
   const handleRewardedDouble = async () => {
-    if (!outcome || bonusClaimed) return;
-    const res = await adService.showRewarded('rewarded_double_coins');
-    if (res.rewarded) {
-      setBonusClaimed(true);
-      onAwardAdBonus(outcome.totalCoinsAwarded, `2x Level Bonus · Lvl ${level.levelNumber}`);
-      setAdMessage(`Verified! +${outcome.totalCoinsAwarded} bonus coins added.`);
-    } else {
-      setAdMessage(res.message);
+    if (!outcome || bonusClaimed || adLoading) return;
+    setAdLoading(true);
+    setAdMessage(null);
+    try {
+      const res = await adService.showRewarded('rewarded_double_coins');
+      if (res.rewarded) {
+        setBonusClaimed(true);
+        onAwardAdBonus(outcome.totalCoinsAwarded, `2x Level Bonus · Lvl ${level.levelNumber}`);
+        setAdMessage(`Verified! +${outcome.totalCoinsAwarded} bonus coins added.`);
+      } else {
+        setAdMessage(res.message);
+      }
+    } finally {
+      setAdLoading(false);
     }
   };
 
   const handleRewardedContinue = async () => {
-    const res = await adService.showRewarded('rewarded_continue');
-    if (res.rewarded) {
-      setOutcome(null);
-      setAdMessage(null);
-      gameRef.current?.getScene()?.grantContinue();
-    } else {
-      setAdMessage(res.message);
+    if (adLoading || reviveUsedThisRun || reviveGrantedRef.current) return;
+    setAdLoading(true);
+    setAdMessage(null);
+    try {
+      const res = await adService.showRewarded('rewarded_continue');
+      if (res.rewarded && !reviveGrantedRef.current) {
+        reviveGrantedRef.current = true;
+        setReviveUsedThisRun(true);
+        setOutcome(null);
+        setAdMessage(null);
+        gameRef.current?.getScene()?.grantContinue();
+      } else if (!res.rewarded) {
+        setAdMessage(res.message);
+      }
+    } catch {
+      setAdMessage('No ad is available right now. Please try again later.');
+    } finally {
+      setAdLoading(false);
     }
   };
 
@@ -436,30 +460,48 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
               </div>
             )}
 
-            {/* Optional Rewarded Ad Placement (strictly honest; no simulated ads) */}
+            {/* Optional Rewarded Ad Placement (strictly voluntary; standard Rewarded format only) */}
             <div className="mt-4">
               {outcome.result.won ? (
                 <button
                   type="button"
                   onClick={handleRewardedDouble}
-                  disabled={bonusClaimed}
-                  className="min-h-[44px] w-full rounded-xl border border-[#FFB703]/60 bg-[#FFFBEB] px-3 py-2 text-xs font-bold text-[#92400E] transition hover:bg-[#FEF3C7] disabled:opacity-50"
+                  disabled={bonusClaimed || adLoading}
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#FFB703]/60 bg-[#FFFBEB] px-3 py-2 text-xs font-bold text-[#92400E] transition hover:bg-[#FEF3C7] disabled:opacity-55"
                 >
+                  {adLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   {bonusClaimed
                     ? t.hud.doubleBonusApplied
-                    : `${t.hud.optionalDouble} (+${outcome.totalCoinsAwarded})`}
+                    : adLoading
+                      ? t.hud.adLoading
+                      : `${t.hud.optionalDouble} (+${outcome.totalCoinsAwarded})`}
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleRewardedContinue}
-                  className="min-h-[44px] w-full rounded-xl border border-[#38BDF8]/50 bg-[#F0F9FF] px-3 py-2 text-xs font-bold text-[#0369A1] transition hover:bg-[#E0F2FE]"
-                >
-                  {t.hud.optionalContinue}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleRewardedContinue}
+                    disabled={adLoading || reviveUsedThisRun}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#38BDF8]/50 bg-[#F0F9FF] px-3 py-2 text-xs font-bold text-[#0369A1] transition hover:bg-[#E0F2FE] disabled:opacity-55"
+                  >
+                    {adLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {reviveUsedThisRun
+                      ? t.hud.reviveUsed
+                      : adLoading
+                        ? t.hud.adLoading
+                        : t.hud.optionalContinue}
+                  </button>
+                  {!reviveUsedThisRun && (
+                    <p className="mt-1.5 text-[11px] leading-snug text-[#2A1F3D]/60">
+                      {t.hud.optionalContinueHint}
+                    </p>
+                  )}
+                </>
               )}
               {adMessage && (
-                <p className="mt-1.5 text-[11px] font-medium text-[#2A1F3D]/65">{adMessage}</p>
+                <p role="status" className="mt-1.5 text-[11px] font-medium text-[#2A1F3D]/70">
+                  {adMessage}
+                </p>
               )}
             </div>
 

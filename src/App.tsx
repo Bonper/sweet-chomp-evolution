@@ -83,11 +83,14 @@ export default function App() {
       audioService.applySettings(loaded.settings);
       adService.setConsentStatus(loaded.settings.consentStatus);
       setIsLoaded(true);
+      if (device.isNativeAndroid) {
+        void adService.initializeForPlatform(device);
+      }
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [device]);
 
   const commitSave = useCallback((next: PlayerSave) => {
     setSave(next);
