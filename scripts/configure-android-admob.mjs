@@ -217,6 +217,435 @@ export function configureAndroidAdMob(
   return validateConfiguredAndroid(androidDir);
 }
 
+export const NATIVE_GUARD_MARKER = '/* EVOBITES_FULLSCREEN_GUARD_V1 */';
+
+function replaceExactOnce(content, target, replacement, label) {
+  const idx = content.indexOf(target);
+  if (idx === -1) {
+    throw new Error(`AdMob plugin patch anchor not found for ${label}.`);
+  }
+  const secondIdx = content.indexOf(target, idx + target.length);
+  if (secondIdx !== -1) {
+    throw new Error(`AdMob plugin patch anchor matched multiple times for ${label}.`);
+  }
+  return content.slice(0, idx) + replacement + content.slice(idx + target.length);
+}
+
+export function patchCapacitorAdMobPlugin(
+  pluginJavaRoot = path.resolve(
+    process.cwd(),
+    'node_modules/@capacitor-community/admob/android/src/main/java/com/getcapacitor/community/admob',
+  ),
+  guardSourcePath = path.resolve(process.cwd(), 'native/android/FullScreenAdGuard.java'),
+) {
+  if (!fs.existsSync(guardSourcePath)) {
+    throw new Error(`Missing FullScreenAdGuard.java at ${guardSourcePath}`);
+  }
+  if (!fs.existsSync(pluginJavaRoot)) {
+    throw new Error(`Missing @capacitor-community/admob Android sources at ${pluginJavaRoot}`);
+  }
+
+  // 1. Install FullScreenAdGuard.java helper.
+  const guardDestPath = path.join(pluginJavaRoot, 'helpers', 'FullScreenAdGuard.java');
+  fs.writeFileSync(guardDestPath, fs.readFileSync(guardSourcePath, 'utf8'), 'utf8');
+
+  // 2. Patch RewardedAdShowCallback.java (preserve 5-arg ctor for RewardedInterstitial).
+  const rewardCallbackPath = path.join(pluginJavaRoot, 'helpers', 'RewardedAdShowCallback.java');
+  let rewardCallback = fs.readFileSync(rewardCallbackPath, 'utf8');
+  if (!rewardCallback.includes(NATIVE_GUARD_MARKER)) {
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '    private com.google.android.libraries.ads.mobile.sdk.common.AdEventCallback paidCallback;',
+      `    ${NATIVE_GUARD_MARKER}\n    private String requestId;\n    private com.google.android.libraries.ads.mobile.sdk.common.AdEventCallback paidCallback;\n\n    public void setRequestId(String requestId) {\n        this.requestId = requestId;\n    }`,
+      'RewardedAdShowCallback.paidCallback',
+    );
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '        notifyListeners.accept(rewardedEvent, reward);',
+      '        notifyListeners.accept(rewardedEvent, FullScreenAdGuard.withRequestId(reward, requestId));',
+      'RewardedAdShowCallback.onUserEarnedReward',
+    );
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '        if (!completed && events.getAdClicked() != null) notifyListeners.accept(events.getAdClicked(), new JSObject());',
+      '        if (!completed && events.getAdClicked() != null) notifyListeners.accept(events.getAdClicked(), FullScreenAdGuard.withRequestId(new JSObject(), requestId));',
+      'RewardedAdShowCallback.onAdClicked',
+    );
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '        if (!completed) notifyListeners.accept(events.getShowed(), new JSObject());',
+      '        if (!completed) notifyListeners.accept(events.getShowed(), FullScreenAdGuard.withRequestId(new JSObject(), requestId));',
+      'RewardedAdShowCallback.onAdShowedFullScreenContent',
+    );
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '        notifyListeners.accept(events.getDismissed(), new JSObject());',
+      '        notifyListeners.accept(events.getDismissed(), FullScreenAdGuard.withRequestId(new JSObject(), requestId));',
+      'RewardedAdShowCallback.onAdDismissedFullScreenContent',
+    );
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '        notifyListeners.accept(events.getFailedToShow(), new AdMobPluginError(error));',
+      '        notifyListeners.accept(events.getFailedToShow(), FullScreenAdGuard.withRequestId(new AdMobPluginError(error), requestId));',
+      'RewardedAdShowCallback.onAdFailedToShowFullScreenContent',
+    );
+    rewardCallback = replaceExactOnce(
+      rewardCallback,
+      '        notifyListeners.accept(events.getFailedToShow(), new AdMobPluginError(-1, message));',
+      '        notifyListeners.accept(events.getFailedToShow(), FullScreenAdGuard.withRequestId(new AdMobPluginError(-1, message), requestId));',
+      'RewardedAdShowCallback.fail',
+    );
+    fs.writeFileSync(rewardCallbackPath, rewardCallback, 'utf8');
+  }
+
+  // 3. Patch AdRewardExecutor.java to acquire/release FullScreenAdGuard and pass requestId.
+  const rewardExecutorPath = path.join(pluginJavaRoot, 'rewarded', 'AdRewardExecutor.java');
+  let rewardExecutor = fs.readFileSync(rewardExecutorPath, 'utf8');
+  if (!rewardExecutor.includes(NATIVE_GUARD_MARKER)) {
+    rewardExecutor = replaceExactOnce(
+      rewardExecutor,
+      'import com.getcapacitor.community.admob.helpers.RewardedAdShowCallback;',
+      `import com.getcapacitor.community.admob.helpers.FullScreenAdGuard;\nimport com.getcapacitor.community.admob.helpers.RewardedAdShowCallback;\nimport java.util.UUID;`,
+      'AdRewardExecutor.imports',
+    );
+    rewardExecutor = replaceExactOnce(
+      rewardExecutor,
+      '    public void showRewardVideoAd(final PluginCall call, BiConsumer<String, JSObject> notifyListenersFunction) {\n' +
+        '        String requestedAdId = call.getString("adId");\n' +
+        '        String adId = requestedAdId != null ? requestedAdId : lastPreparedAdId;\n' +
+        '        RewardedAd ad = adId != null ? preparedAds.get(adId) : null;\n\n' +
+        '        if (ad == null) {\n' +
+        '            String errorMessage = "No Reward Video Ad can be shown. It was not prepared or maybe it failed to be prepared.";\n' +
+        '            call.reject(errorMessage);\n' +
+        '            AdMobPluginError errorObject = new AdMobPluginError(-1, errorMessage);\n' +
+        '            notifyListenersFunction.accept(RewardAdPluginEvents.FailedToLoad, errorObject);\n' +
+        '            return;\n' +
+        '        }\n\n' +
+        '        try {\n' +
+        '            activitySupplier.get().runOnUiThread(() -> {\n' +
+        '                if (showing) {\n' +
+        '                    call.reject("An ad is already showing", "REWARDED_AD_ALREADY_SHOWING");\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                if (preparedAds.get(adId) != ad) {\n' +
+        '                    call.reject("Rewarded ad is no longer ready");\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                showing = true;\n' +
+        '                RewardedAdShowCallback callback = new RewardedAdShowCallback(\n' +
+        '                    call,\n' +
+        '                    RewardAdPluginEvents.INSTANCE,\n' +
+        '                    RewardAdPluginEvents.Rewarded,\n' +
+        '                    notifyListenersFunction,\n' +
+        '                    () -> {\n' +
+        '                        showing = false;\n' +
+        '                        preparedAds.remove(adId, ad);\n' +
+        '                        if (!preparedAds.containsKey(lastPreparedAdId)) {\n' +
+        '                            lastPreparedAdId = null;\n' +
+        '                            for (String remainingAdId : preparedAds.keySet()) lastPreparedAdId = remainingAdId;\n' +
+        '                        }\n' +
+        '                    }\n' +
+        '                );\n' +
+        '                try {\n' +
+        '                    callback.setPaidCallback(ad.getAdEventCallback());',
+      `    ${NATIVE_GUARD_MARKER}\n` +
+        '    public void showRewardVideoAd(final PluginCall call, BiConsumer<String, JSObject> notifyListenersFunction) {\n' +
+        '        String requestedAdId = call.getString("adId");\n' +
+        '        final String requestId = call.getString("requestId", UUID.randomUUID().toString());\n' +
+        '        String adId = requestedAdId != null ? requestedAdId : lastPreparedAdId;\n' +
+        '        RewardedAd ad = adId != null ? preparedAds.get(adId) : null;\n\n' +
+        '        if (ad == null) {\n' +
+        '            String errorMessage = "No Reward Video Ad can be shown. It was not prepared or maybe it failed to be prepared.";\n' +
+        '            call.reject(errorMessage);\n' +
+        '            AdMobPluginError errorObject = new AdMobPluginError(-1, errorMessage);\n' +
+        '            notifyListenersFunction.accept(RewardAdPluginEvents.FailedToLoad, FullScreenAdGuard.withRequestId(errorObject, requestId));\n' +
+        '            return;\n' +
+        '        }\n\n' +
+        '        try {\n' +
+        '            activitySupplier.get().runOnUiThread(() -> {\n' +
+        '                if (showing || !FullScreenAdGuard.tryAcquire(requestId, "rewarded")) {\n' +
+        '                    call.reject("An ad is already showing", "REWARDED_AD_ALREADY_SHOWING");\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                if (preparedAds.get(adId) != ad) {\n' +
+        '                    FullScreenAdGuard.release(requestId);\n' +
+        '                    call.reject("Rewarded ad is no longer ready");\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                showing = true;\n' +
+        '                RewardedAdShowCallback callback = new RewardedAdShowCallback(\n' +
+        '                    call,\n' +
+        '                    RewardAdPluginEvents.INSTANCE,\n' +
+        '                    RewardAdPluginEvents.Rewarded,\n' +
+        '                    notifyListenersFunction,\n' +
+        '                    () -> {\n' +
+        '                        showing = false;\n' +
+        '                        FullScreenAdGuard.release(requestId);\n' +
+        '                        preparedAds.remove(adId, ad);\n' +
+        '                        if (!preparedAds.containsKey(lastPreparedAdId)) {\n' +
+        '                            lastPreparedAdId = null;\n' +
+        '                            for (String remainingAdId : preparedAds.keySet()) lastPreparedAdId = remainingAdId;\n' +
+        '                        }\n' +
+        '                    }\n' +
+        '                );\n' +
+        '                try {\n' +
+        '                    callback.setRequestId(requestId);\n' +
+        '                    callback.setPaidCallback(ad.getAdEventCallback());',
+      'AdRewardExecutor.showRewardVideoAd',
+    );
+    fs.writeFileSync(rewardExecutorPath, rewardExecutor, 'utf8');
+  }
+
+  // 4. Patch AdInterstitialExecutor.java to acquire/release FullScreenAdGuard and stamp requestId.
+  const interExecutorPath = path.join(pluginJavaRoot, 'interstitial', 'AdInterstitialExecutor.java');
+  let interExecutor = fs.readFileSync(interExecutorPath, 'utf8');
+  if (!interExecutor.includes(NATIVE_GUARD_MARKER)) {
+    interExecutor = replaceExactOnce(
+      interExecutor,
+      'import com.getcapacitor.community.admob.helpers.RequestHelper;',
+      'import com.getcapacitor.community.admob.helpers.FullScreenAdGuard;\nimport com.getcapacitor.community.admob.helpers.RequestHelper;\nimport java.util.UUID;\nimport java.util.concurrent.atomic.AtomicBoolean;',
+      'AdInterstitialExecutor.imports',
+    );
+    interExecutor = replaceExactOnce(
+      interExecutor,
+      '    public void showInterstitial(final PluginCall call, BiConsumer<String, JSObject> notifyListenersFunction) {\n' +
+        '        String requestedAdId = call.getString("adId");\n' +
+        '        String adId = requestedAdId != null ? requestedAdId : lastPreparedAdId;\n' +
+        '        InterstitialAd ad = adId != null ? preparedAds.get(adId) : null;\n\n' +
+        '        AdExpiration expiration = preparedAdExpirations.get(adId);\n' +
+        '        if (ad == null) {\n' +
+        '            String errorMessage = "No Interstitial can be shown. It was not prepared or maybe it failed to be prepared.";\n' +
+        '            call.reject(errorMessage);\n' +
+        '            AdMobPluginError errorObject = new AdMobPluginError(-1, errorMessage);\n' +
+        '            notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.FailedToLoad, errorObject);\n' +
+        '            return;\n' +
+        '        }\n\n' +
+        '        final InterstitialAd adToShow = ad;\n' +
+        '        activitySupplier.get().runOnUiThread(() -> {\n' +
+        '            try {\n' +
+        '                if (expiration != null && expiration.isExpired()) {\n' +
+        '                    removePreparedAd(adId, adToShow);\n' +
+        '                    String message = "Interstitial ad expired. Prepare a new ad before showing it.";\n' +
+        '                    call.reject(message, "AD_EXPIRED");\n' +
+        '                    notifyListenersFunction.accept(\n' +
+        '                        InterstitialAdPluginPluginEvent.INSTANCE.getFailedToShow(),\n' +
+        '                        new AdMobPluginError(-1, message)\n' +
+        '                    );\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                adToShow.setAdEventCallback(\n' +
+        '                    adCallbackAndListeners.getInterstitialAdEventCallback(\n' +
+        '                        notifyListenersFunction,\n' +
+        '                        () -> {\n' +
+        '                            removePreparedAd(adId, adToShow);\n' +
+        '                        },\n' +
+        '                        adToShow.getAdEventCallback()\n' +
+        '                    )\n' +
+        '                );\n' +
+        '                adToShow.show(activitySupplier.get());\n' +
+        '                call.resolve();\n' +
+        '            } catch (Exception ex) {\n' +
+        '                call.reject(ex.getLocalizedMessage(), ex);\n' +
+        '            }\n' +
+        '        });\n' +
+        '    }',
+      `    ${NATIVE_GUARD_MARKER}\n` +
+        '    public void showInterstitial(final PluginCall call, BiConsumer<String, JSObject> notifyListenersFunction) {\n' +
+        '        String requestedAdId = call.getString("adId");\n' +
+        '        final String requestId = call.getString("requestId", UUID.randomUUID().toString());\n' +
+        '        String adId = requestedAdId != null ? requestedAdId : lastPreparedAdId;\n' +
+        '        InterstitialAd ad = adId != null ? preparedAds.get(adId) : null;\n\n' +
+        '        AdExpiration expiration = preparedAdExpirations.get(adId);\n' +
+        '        if (ad == null) {\n' +
+        '            String errorMessage = "No Interstitial can be shown. It was not prepared or maybe it failed to be prepared.";\n' +
+        '            call.reject(errorMessage);\n' +
+        '            AdMobPluginError errorObject = new AdMobPluginError(-1, errorMessage);\n' +
+        '            notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.FailedToLoad, FullScreenAdGuard.withRequestId(errorObject, requestId));\n' +
+        '            return;\n' +
+        '        }\n\n' +
+        '        final InterstitialAd adToShow = ad;\n' +
+        '        activitySupplier.get().runOnUiThread(() -> {\n' +
+        '            boolean acquired = false;\n' +
+        '            final AtomicBoolean released = new AtomicBoolean(false);\n' +
+        '            final Runnable releaseOnce = () -> {\n' +
+        '                if (released.compareAndSet(false, true)) {\n' +
+        '                    removePreparedAd(adId, adToShow);\n' +
+        '                    FullScreenAdGuard.release(requestId);\n' +
+        '                }\n' +
+        '            };\n' +
+        '            try {\n' +
+        '                if (expiration != null && expiration.isExpired()) {\n' +
+        '                    removePreparedAd(adId, adToShow);\n' +
+        '                    String message = "Interstitial ad expired. Prepare a new ad before showing it.";\n' +
+        '                    call.reject(message, "AD_EXPIRED");\n' +
+        '                    notifyListenersFunction.accept(\n' +
+        '                        InterstitialAdPluginPluginEvent.INSTANCE.getFailedToShow(),\n' +
+        '                        FullScreenAdGuard.withRequestId(new AdMobPluginError(-1, message), requestId)\n' +
+        '                    );\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                if (!FullScreenAdGuard.tryAcquire(requestId, "interstitial")) {\n' +
+        '                    call.reject("An ad is already showing", "FULL_SCREEN_AD_ALREADY_SHOWING");\n' +
+        '                    return;\n' +
+        '                }\n' +
+        '                acquired = true;\n' +
+        '                adToShow.setAdEventCallback(\n' +
+        '                    adCallbackAndListeners.getInterstitialAdEventCallback(\n' +
+        '                        notifyListenersFunction,\n' +
+        '                        releaseOnce,\n' +
+        '                        adToShow.getAdEventCallback(),\n' +
+        '                        requestId\n' +
+        '                    )\n' +
+        '                );\n' +
+        '                adToShow.show(activitySupplier.get());\n' +
+        '                call.resolve();\n' +
+        '            } catch (Exception ex) {\n' +
+        '                if (acquired) {\n' +
+        '                    releaseOnce.run();\n' +
+        '                }\n' +
+        '                call.reject(ex.getLocalizedMessage(), ex);\n' +
+        '            }\n' +
+        '        });\n' +
+        '    }',
+      'AdInterstitialExecutor.showInterstitial',
+    );
+    fs.writeFileSync(interExecutorPath, interExecutor, 'utf8');
+  }
+
+  // 5. Patch InterstitialAdCallbackAndListeners.kt to stamp requestId on load & presentation events.
+  const interCallbacksPath = path.join(pluginJavaRoot, 'interstitial', 'InterstitialAdCallbackAndListeners.kt');
+  let interCallbacks = fs.readFileSync(interCallbacksPath, 'utf8');
+  if (!interCallbacks.includes(NATIVE_GUARD_MARKER)) {
+    interCallbacks = replaceExactOnce(
+      interCallbacks,
+      'import com.getcapacitor.community.admob.helpers.AdExpiration',
+      `import com.getcapacitor.community.admob.helpers.AdExpiration\nimport com.getcapacitor.community.admob.helpers.FullScreenAdGuard`,
+      'InterstitialAdCallbackAndListeners.imports',
+    );
+    interCallbacks = replaceExactOnce(
+      interCallbacks,
+      '                notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.Loaded, adInfo)',
+      '                notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.Loaded, FullScreenAdGuard.withRequestId(adInfo, call.getString("requestId")))',
+      'InterstitialAdCallbackAndListeners.Loaded',
+    );
+    interCallbacks = replaceExactOnce(
+      interCallbacks,
+      '                notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.FailedToLoad, adMobError)',
+      '                notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.FailedToLoad, FullScreenAdGuard.withRequestId(adMobError, call.getString("requestId")))',
+      'InterstitialAdCallbackAndListeners.FailedToLoad',
+    );
+    interCallbacks = replaceExactOnce(
+      interCallbacks,
+      '    @JvmOverloads\n' +
+        '    fun getInterstitialAdEventCallback(\n' +
+        '        notifyListenersFunction: BiConsumer<String, JSObject>,\n' +
+        '        onCompleted: Runnable? = null,\n' +
+        '        paidCallback: InterstitialAdEventCallback? = null,\n' +
+        '    ): InterstitialAdEventCallback {\n' +
+        '        return object : InterstitialAdEventCallback {\n' +
+        '            override fun onAdPaid(value: com.google.android.libraries.ads.mobile.sdk.common.AdValue) { paidCallback?.onAdPaid(value) }\n' +
+        '            override fun onAdShowedFullScreenContent() {\n' +
+        '                notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.Showed, JSObject())\n' +
+        '            }\n\n' +
+        '            override fun onAdDismissedFullScreenContent() {\n' +
+        '                onCompleted?.run()\n' +
+        '                notifyListenersFunction.accept(InterstitialAdPluginPluginEvent.Dismissed, JSObject())\n' +
+        '            }\n\n' +
+        '            override fun onAdFailedToShowFullScreenContent(fullScreenContentError: FullScreenContentError) {\n' +
+        '                onCompleted?.run()\n' +
+        '                notifyListenersFunction.accept(\n' +
+        '                    InterstitialAdPluginPluginEvent.FailedToShow,\n' +
+        '                    AdMobPluginError(fullScreenContentError),\n' +
+        '                )\n' +
+        '            }\n' +
+        '        }\n' +
+        '    }',
+      `    ${NATIVE_GUARD_MARKER}\n` +
+        '    @JvmOverloads\n' +
+        '    fun getInterstitialAdEventCallback(\n' +
+        '        notifyListenersFunction: BiConsumer<String, JSObject>,\n' +
+        '        onCompleted: Runnable? = null,\n' +
+        '        paidCallback: InterstitialAdEventCallback? = null,\n' +
+        '        requestId: String? = null,\n' +
+        '    ): InterstitialAdEventCallback {\n' +
+        '        return object : InterstitialAdEventCallback {\n' +
+        '            override fun onAdPaid(value: com.google.android.libraries.ads.mobile.sdk.common.AdValue) { paidCallback?.onAdPaid(value) }\n' +
+        '            override fun onAdShowedFullScreenContent() {\n' +
+        '                notifyListenersFunction.accept(\n' +
+        '                    InterstitialAdPluginPluginEvent.Showed,\n' +
+        '                    FullScreenAdGuard.withRequestId(JSObject(), requestId),\n' +
+        '                )\n' +
+        '            }\n\n' +
+        '            override fun onAdDismissedFullScreenContent() {\n' +
+        '                onCompleted?.run()\n' +
+        '                notifyListenersFunction.accept(\n' +
+        '                    InterstitialAdPluginPluginEvent.Dismissed,\n' +
+        '                    FullScreenAdGuard.withRequestId(JSObject(), requestId),\n' +
+        '                )\n' +
+        '            }\n\n' +
+        '            override fun onAdFailedToShowFullScreenContent(fullScreenContentError: FullScreenContentError) {\n' +
+        '                onCompleted?.run()\n' +
+        '                notifyListenersFunction.accept(\n' +
+        '                    InterstitialAdPluginPluginEvent.FailedToShow,\n' +
+        '                    FullScreenAdGuard.withRequestId(AdMobPluginError(fullScreenContentError), requestId),\n' +
+        '                )\n' +
+        '            }\n' +
+        '        }\n' +
+        '    }',
+      'InterstitialAdCallbackAndListeners.getInterstitialAdEventCallback',
+    );
+    fs.writeFileSync(interCallbacksPath, interCallbacks, 'utf8');
+  }
+
+  // 6. Patch RewardedAdCallbackAndListeners.kt to stamp requestId on load events.
+  const rewardCallbacksPath = path.join(pluginJavaRoot, 'rewarded', 'RewardedAdCallbackAndListeners.kt');
+  let rewardCallbacks = fs.readFileSync(rewardCallbacksPath, 'utf8');
+  if (!rewardCallbacks.includes(NATIVE_GUARD_MARKER)) {
+    rewardCallbacks = replaceExactOnce(
+      rewardCallbacks,
+      'import com.getcapacitor.community.admob.models.AdMobPluginError',
+      `import com.getcapacitor.community.admob.helpers.FullScreenAdGuard\nimport com.getcapacitor.community.admob.models.AdMobPluginError`,
+      'RewardedAdCallbackAndListeners.imports',
+    );
+    rewardCallbacks = replaceExactOnce(
+      rewardCallbacks,
+      '                notifyListenersFunction.accept(RewardAdPluginEvents.Loaded, adInfo)',
+      `                ${NATIVE_GUARD_MARKER}\n                notifyListenersFunction.accept(RewardAdPluginEvents.Loaded, FullScreenAdGuard.withRequestId(adInfo, call.getString("requestId")))`,
+      'RewardedAdCallbackAndListeners.Loaded',
+    );
+    rewardCallbacks = replaceExactOnce(
+      rewardCallbacks,
+      '                notifyListenersFunction.accept(RewardAdPluginEvents.FailedToLoad, adMobError)',
+      '                notifyListenersFunction.accept(RewardAdPluginEvents.FailedToLoad, FullScreenAdGuard.withRequestId(adMobError, call.getString("requestId")))',
+      'RewardedAdCallbackAndListeners.FailedToLoad',
+    );
+    fs.writeFileSync(rewardCallbacksPath, rewardCallbacks, 'utf8');
+  }
+
+  // 7. Expose getFullScreenAdState on AdMob.java for authoritative native reconciliation.
+  const adMobJavaPath = path.join(pluginJavaRoot, 'AdMob.java');
+  let adMobJava = fs.readFileSync(adMobJavaPath, 'utf8');
+  if (!adMobJava.includes(NATIVE_GUARD_MARKER)) {
+    adMobJava = replaceExactOnce(
+      adMobJava,
+      '    @PluginMethod\n    public void showRewardVideoAd(final PluginCall call) {\n        adRewardExecutor.showRewardVideoAd(call, this::notifyListeners);\n    }',
+      '    @PluginMethod\n    public void showRewardVideoAd(final PluginCall call) {\n        adRewardExecutor.showRewardVideoAd(call, this::notifyListeners);\n    }\n\n' +
+        `    ${NATIVE_GUARD_MARKER}\n` +
+        '    @PluginMethod\n' +
+        '    public void getFullScreenAdState(final PluginCall call) {\n' +
+        '        call.resolve(com.getcapacitor.community.admob.helpers.FullScreenAdGuard.getState());\n' +
+        '    }',
+      'AdMob.getFullScreenAdState',
+    );
+    fs.writeFileSync(adMobJavaPath, adMobJava, 'utf8');
+  }
+
+  return {
+    guardDestPath,
+    patched: true,
+  };
+}
+
 // Execute when run directly from CLI / GitHub Actions.
 const isDirectRun =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
@@ -226,7 +655,8 @@ if (isDirectRun) {
     ? path.resolve(process.cwd(), process.argv[2])
     : path.resolve(process.cwd(), 'android');
   const result = configureAndroidAdMob(targetDir, GOOGLE_TEST_ADMOB_APP_ID);
+  const guardResult = patchCapacitorAdMobPlugin();
   console.log(
-    `Configured AdMob Android manifest & Gradle placeholder safely (applicationId=${result.applicationId}, metaData=${result.metaDataCount}, defaultAppId=test).`,
+    `Configured AdMob Android manifest & Gradle placeholder safely (applicationId=${result.applicationId}, metaData=${result.metaDataCount}, defaultAppId=test, fullScreenGuard=${guardResult.patched}).`,
   );
 }

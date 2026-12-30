@@ -21,6 +21,8 @@ export interface AdConfig {
   admobBannerId?: string;
   admobInterstitialId?: string;
   admobRewardedId?: string;
+  consentOperationTimeoutMs?: number;
+  adOperationTimeoutMs?: number;
 }
 
 export interface AdShowResult {
@@ -52,6 +54,8 @@ export interface AdProviderAdapter {
   initialize?(): Promise<void>;
   ensureConsentReady?(options?: {forceRefresh?: boolean}): Promise<ExternalConsentState>;
   getExternalConsentState?(): ExternalConsentState;
+  isNativeFullScreenAdOpen?(): boolean;
+  reconcileNativePresentation?(): Promise<boolean>;
   showPrivacyOptionsForm?(): Promise<boolean>;
   showBanner(placement: AdPlacement, testMode: boolean): Promise<boolean>;
   hideBanner(): Promise<void>;
@@ -72,6 +76,35 @@ const DEFAULT_AD_CONFIG: AdConfig = {
   admobInterstitialId: undefined,
   admobRewardedId: undefined,
 };
+
+const DEFAULT_CONSENT_OPERATION_TIMEOUT_MS = 75_000;
+const DEFAULT_AD_OPERATION_TIMEOUT_MS = 150_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let finished = false;
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      reject(new Error(message));
+    }, timeoutMs);
+
+    promise.then(
+      (value) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 function loadConfigFromEnv(): AdConfig {
   const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env ?? {};
@@ -137,6 +170,25 @@ export class AdService {
 
   public isRewardedInFlight(): boolean {
     return this.rewardedInFlight;
+  }
+
+  public isInterstitialInFlight(): boolean {
+    return this.interstitialInFlight;
+  }
+
+  public isAnyAdInFlight(): boolean {
+    return this.rewardedInFlight || this.interstitialInFlight;
+  }
+
+  public isNativeFullScreenAdOpen(): boolean {
+    return Boolean(this.adapter?.isNativeFullScreenAdOpen?.());
+  }
+
+  public async reconcileNativePresentation(): Promise<boolean> {
+    if (this.adapter?.reconcileNativePresentation) {
+      return this.adapter.reconcileNativePresentation();
+    }
+    return this.isNativeFullScreenAdOpen();
   }
 
   public recordLevelCompleted(): void {
@@ -269,6 +321,9 @@ export class AdService {
     if (this.rewardedInFlight || this.interstitialInFlight) {
       return {allowed: false, reason: 'in_progress'};
     }
+    if (this.isNativeFullScreenAdOpen() && !this.adapter?.reconcileNativePresentation) {
+      return {allowed: false, reason: 'in_progress'};
+    }
     if (this.levelsSinceInterstitial < this.config.minLevelsBetweenInterstitials) {
       return {allowed: false, reason: 'cooldown_active'};
     }
@@ -308,8 +363,25 @@ export class AdService {
 
     this.interstitialInFlight = true;
     try {
+      if (await this.reconcileNativePresentation()) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'in_progress',
+          message: 'Another ad is already displaying. Please close it first.',
+        };
+      }
+      const consentTimeoutMs =
+        this.config.consentOperationTimeoutMs ?? DEFAULT_CONSENT_OPERATION_TIMEOUT_MS;
+      const adOperationTimeoutMs =
+        this.config.adOperationTimeoutMs ?? DEFAULT_AD_OPERATION_TIMEOUT_MS;
+
       if (this.config.provider === 'admob' && this.adapter.ensureConsentReady) {
-        await this.adapter.ensureConsentReady();
+        await withTimeout(
+          this.adapter.ensureConsentReady(),
+          consentTimeoutMs,
+          'Ad consent verification timed out.',
+        );
       }
       if (!this.canRequestAdsWithConsent()) {
         return {
@@ -320,7 +392,11 @@ export class AdService {
         };
       }
 
-      const res = await this.adapter.showInterstitial(placement, this.config.testMode);
+      const res = await withTimeout(
+        this.adapter.showInterstitial(placement, this.config.testMode),
+        adOperationTimeoutMs,
+        'Interstitial ad timed out.',
+      );
       if (res.shown) {
         this.lastInterstitialAt = nowMs;
         this.levelsSinceInterstitial = 0;
@@ -375,10 +451,27 @@ export class AdService {
 
     this.rewardedInFlight = true;
     try {
+      if (await this.reconcileNativePresentation()) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'in_progress',
+          message: 'An ad is already displaying. Please close it first.',
+        };
+      }
+      const consentTimeoutMs =
+        this.config.consentOperationTimeoutMs ?? DEFAULT_CONSENT_OPERATION_TIMEOUT_MS;
+      const adOperationTimeoutMs =
+        this.config.adOperationTimeoutMs ?? DEFAULT_AD_OPERATION_TIMEOUT_MS;
+
       // On native Android, await startup UMP init (or safe retry after transient errors)
       // before evaluating consent eligibility. Never bypasses Google's consent result.
       if (this.config.provider === 'admob' && this.adapter.ensureConsentReady) {
-        await this.adapter.ensureConsentReady();
+        await withTimeout(
+          this.adapter.ensureConsentReady(),
+          consentTimeoutMs,
+          'Ad consent verification timed out.',
+        );
       }
 
       if (!this.canRequestAdsWithConsent()) {
@@ -390,7 +483,11 @@ export class AdService {
         };
       }
 
-      const res = await this.adapter.showRewarded(placement, this.config.testMode);
+      const res = await withTimeout(
+        this.adapter.showRewarded(placement, this.config.testMode),
+        adOperationTimeoutMs,
+        'Rewarded ad timed out.',
+      );
       if (res.shown) {
         this.lastRewardedAt = nowMs;
       }
@@ -412,7 +509,7 @@ export class AdService {
         shown: false,
         rewarded: false,
         reason: 'failed',
-        message: 'Ad failed to load. No bonus was awarded.',
+        message: 'No ad is available right now. Please try again later.',
       };
     } finally {
       this.rewardedInFlight = false;

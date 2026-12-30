@@ -72,6 +72,14 @@ export interface AdMobConsentInfoLike {
   privacyOptionsRequirementStatus?: string;
 }
 
+export interface NativeFullScreenAdStateLike {
+  showing: boolean;
+  requestId?: string;
+  format?: string;
+  startedAtMs?: number;
+  requestCorrelation?: boolean;
+}
+
 export interface AdMobPluginLike {
   initialize: (options?: {
     initializeForTesting?: boolean;
@@ -85,18 +93,21 @@ export interface AdMobPluginLike {
   showPrivacyOptionsForm: () => Promise<void>;
   prepareRewardVideoAd: (options: {
     adId: string;
+    requestId?: string;
     isTesting?: boolean;
     npa?: boolean;
     immersiveMode?: boolean;
   }) => Promise<unknown>;
-  showRewardVideoAd: (options?: {adId?: string}) => Promise<AdMobRewardEventLike | null>;
+  showRewardVideoAd: (options?: {adId?: string; requestId?: string}) => Promise<AdMobRewardEventLike | null>;
   prepareInterstitial: (options: {
     adId: string;
+    requestId?: string;
     isTesting?: boolean;
     npa?: boolean;
     immersiveMode?: boolean;
   }) => Promise<unknown>;
-  showInterstitial: (options?: {adId?: string}) => Promise<void>;
+  showInterstitial: (options?: {adId?: string; requestId?: string}) => Promise<void>;
+  getFullScreenAdState?: () => Promise<NativeFullScreenAdStateLike>;
   addListener: (
     eventName: string,
     listenerFunc: (data?: unknown) => void,
@@ -107,10 +118,21 @@ export interface AdMobAdapterOptions {
   rewardedAdUnitId?: string;
   interstitialAdUnitId?: string;
   isTesting?: boolean;
+  pluginLoadTimeoutMs?: number;
+  initTimeoutMs?: number;
+  consentInfoTimeoutMs?: number;
+  consentFormTimeoutMs?: number;
+  privacyOptionsTimeoutMs?: number;
   loadTimeoutMs?: number;
+  showTimeoutMs?: number;
   interstitialLoadTimeoutMs?: number;
+  interstitialShowTimeoutMs?: number;
   dismissFallbackMs?: number;
+  listenerCleanupTimeoutMs?: number;
+  nativeStateQueryTimeoutMs?: number;
   consentRetryCooldownMs?: number;
+  /** Optional strict mode requiring matching requestId on every native callback event. */
+  requireRequestCorrelation?: boolean;
   /** Optional injection hooks for automated unit testing without native runtime. */
   pluginLoader?: () => Promise<AdMobPluginLike>;
   isNativeAndroidOverride?: () => boolean;
@@ -135,10 +157,89 @@ const INTERSTITIAL_EVENTS = {
   dismissed: 'interstitialAdDismissed',
 } as const;
 
-const DEFAULT_LOAD_TIMEOUT_MS = 15_000;
-const DEFAULT_INTERSTITIAL_LOAD_TIMEOUT_MS = 10_000;
-const DEFAULT_DISMISS_FALLBACK_MS = 1_500;
-const DEFAULT_CONSENT_RETRY_COOLDOWN_MS = 3_000;
+export const ADMOB_ADAPTER_TIMEOUT_DEFAULTS = {
+  pluginLoadTimeoutMs: 10_000,
+  initTimeoutMs: 12_000,
+  consentInfoTimeoutMs: 10_000,
+  consentFormTimeoutMs: 60_000,
+  privacyOptionsTimeoutMs: 60_000,
+  loadTimeoutMs: 15_000,
+  // 120s accommodates 30s-60s rewarded videos, playable end cards, and brief app backgrounding.
+  showTimeoutMs: 120_000,
+  interstitialLoadTimeoutMs: 10_000,
+  // 60s accommodates full-screen interstitials and end cards without cutting off normal dismissal.
+  interstitialShowTimeoutMs: 60_000,
+  dismissFallbackMs: 1_500,
+  listenerCleanupTimeoutMs: 2_000,
+  nativeStateQueryTimeoutMs: 2_000,
+  consentRetryCooldownMs: 3_000,
+} as const;
+
+const ALREADY_SHOWING_ERROR_CODES = new Set([
+  'REWARDED_AD_ALREADY_SHOWING',
+  'FULL_SCREEN_AD_ALREADY_SHOWING',
+]);
+
+let requestIdCounter = 0;
+
+function generateAdRequestId(prefix: 'rewarded' | 'interstitial'): string {
+  requestIdCounter += 1;
+  const randomPart =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${requestIdCounter}-${randomPart}`;
+}
+
+function extractEventRequestId(data: unknown): string | null {
+  if (typeof data !== 'object' || data === null || !('requestId' in data)) return null;
+  const candidate = (data as {requestId?: unknown}).requestId;
+  return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+}
+
+class AdTimeoutError extends Error {
+  public readonly code = 'AD_TIMEOUT';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'AdTimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let finished = false;
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      reject(new AdTimeoutError(message));
+    }, timeoutMs);
+
+    promise.then(
+      (value) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+interface ActiveNativePresentation {
+  requestId: string;
+  format: 'rewarded' | 'interstitial';
+  adShown: boolean;
+  startedAtMs: number;
+  uiTimedOut: boolean;
+  releaseLifecycle: () => void;
+}
 
 export function isNativeAndroidRuntime(): boolean {
   if (typeof window === 'undefined') return false;
@@ -156,8 +257,13 @@ async function defaultLoadAdMobPlugin(): Promise<AdMobPluginLike> {
 /**
  * Google AdMob adapter for Capacitor Android (@capacitor-community/admob v9).
  *
- * Uses the STANDARD Rewarded ad format (NOT Rewarded Interstitial).
- * Strictly inactive on Android browsers, iPhone/iPad, and desktop browsers.
+ * Uses the STANDARD Rewarded ad format (NOT Rewarded Interstitial) and standard Interstitial
+ * at natural level transitions. Strictly inactive on Android browsers, iPhone/iPad, and desktop.
+ *
+ * Separates three distinct concepts:
+ * 1. UI operation timeout (`inFlight` / Promise settlement) so loading indicators always clear.
+ * 2. Native presentation lifecycle (`dismissed` / `failedToShow` listeners correlated by `requestId`).
+ * 3. Global full-screen mutex (`activeNativePresentation` + native `FullScreenAdGuard`).
  */
 export class CapacitorAdMobAdapter implements AdProviderAdapter {
   public readonly id = 'admob' as const;
@@ -165,10 +271,20 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
   private readonly rewardedAdUnitId: string;
   private readonly interstitialAdUnitId?: string;
   private readonly isTesting: boolean;
+  private readonly pluginLoadTimeoutMs: number;
+  private readonly initTimeoutMs: number;
+  private readonly consentInfoTimeoutMs: number;
+  private readonly consentFormTimeoutMs: number;
+  private readonly privacyOptionsTimeoutMs: number;
   private readonly loadTimeoutMs: number;
+  private readonly showTimeoutMs: number;
   private readonly interstitialLoadTimeoutMs: number;
+  private readonly interstitialShowTimeoutMs: number;
   private readonly dismissFallbackMs: number;
+  private readonly listenerCleanupTimeoutMs: number;
+  private readonly nativeStateQueryTimeoutMs: number;
   private readonly consentRetryCooldownMs: number;
+  private readonly requireRequestCorrelation: boolean;
   private readonly pluginLoader: () => Promise<AdMobPluginLike>;
   private readonly checkNativeAndroid: () => boolean;
 
@@ -179,6 +295,8 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
   private consentPromise: Promise<ExternalConsentState> | null = null;
   private lastConsentAttemptAt = 0;
   private inFlight = false;
+  private activeNativePresentation: ActiveNativePresentation | null = null;
+  private nativeReportsRequestIds = false;
   private consentState: ExternalConsentState = {
     checked: false,
     canRequestAds: false,
@@ -194,12 +312,30 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
     this.interstitialAdUnitId = this.isTesting
       ? options.interstitialAdUnitId || ADMOB_TEST_IDS.interstitialAdUnitId
       : options.interstitialAdUnitId;
-    this.loadTimeoutMs = options.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
+    this.pluginLoadTimeoutMs =
+      options.pluginLoadTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.pluginLoadTimeoutMs;
+    this.initTimeoutMs = options.initTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.initTimeoutMs;
+    this.consentInfoTimeoutMs =
+      options.consentInfoTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.consentInfoTimeoutMs;
+    this.consentFormTimeoutMs =
+      options.consentFormTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.consentFormTimeoutMs;
+    this.privacyOptionsTimeoutMs =
+      options.privacyOptionsTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.privacyOptionsTimeoutMs;
+    this.loadTimeoutMs = options.loadTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.loadTimeoutMs;
+    this.showTimeoutMs = options.showTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.showTimeoutMs;
     this.interstitialLoadTimeoutMs =
-      options.interstitialLoadTimeoutMs ?? DEFAULT_INTERSTITIAL_LOAD_TIMEOUT_MS;
-    this.dismissFallbackMs = options.dismissFallbackMs ?? DEFAULT_DISMISS_FALLBACK_MS;
+      options.interstitialLoadTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.interstitialLoadTimeoutMs;
+    this.interstitialShowTimeoutMs =
+      options.interstitialShowTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.interstitialShowTimeoutMs;
+    this.dismissFallbackMs =
+      options.dismissFallbackMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.dismissFallbackMs;
+    this.listenerCleanupTimeoutMs =
+      options.listenerCleanupTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.listenerCleanupTimeoutMs;
+    this.nativeStateQueryTimeoutMs =
+      options.nativeStateQueryTimeoutMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.nativeStateQueryTimeoutMs;
     this.consentRetryCooldownMs =
-      options.consentRetryCooldownMs ?? DEFAULT_CONSENT_RETRY_COOLDOWN_MS;
+      options.consentRetryCooldownMs ?? ADMOB_ADAPTER_TIMEOUT_DEFAULTS.consentRetryCooldownMs;
+    this.requireRequestCorrelation = options.requireRequestCorrelation ?? false;
     this.pluginLoader = options.pluginLoader ?? defaultLoadAdMobPlugin;
     this.checkNativeAndroid = options.isNativeAndroidOverride ?? isNativeAndroidRuntime;
   }
@@ -208,8 +344,83 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
     return this.checkNativeAndroid();
   }
 
+  public isNativeFullScreenAdOpen(): boolean {
+    return this.activeNativePresentation !== null;
+  }
+
+  public async reconcileNativePresentation(): Promise<boolean> {
+    return this.isBlockedByNativePresentation();
+  }
+
   public getExternalConsentState(): ExternalConsentState {
     return {...this.consentState};
+  }
+
+  private matchesRequest(data: unknown, requestId: string): boolean {
+    const eventReqId = extractEventRequestId(data);
+    if (eventReqId !== null) {
+      this.nativeReportsRequestIds = true;
+      return eventReqId === requestId;
+    }
+    if (this.requireRequestCorrelation || this.nativeReportsRequestIds) {
+      return false;
+    }
+    return true;
+  }
+
+  private cleanupHandles(handles: PluginListenerHandleLike[]): Promise<void> {
+    if (handles.length === 0) return Promise.resolve();
+    const toRemove = handles.splice(0, handles.length);
+    return withTimeout(
+      Promise.allSettled(toRemove.map((handle) => handle.remove())),
+      this.listenerCleanupTimeoutMs,
+      'Listener cleanup timed out.',
+    ).then(
+      () => {},
+      () => {},
+    );
+  }
+
+  private releaseNativePresentationIfOwned(requestId: string): void {
+    const current = this.activeNativePresentation;
+    if (!current || current.requestId !== requestId) return;
+    this.activeNativePresentation = null;
+    current.releaseLifecycle();
+  }
+
+  /**
+   * Checks both the local presentation guard and (when available) the authoritative
+   * native FullScreenAdGuard state. Fails closed whenever native state is active or unknown
+   * while a local presentation is still tracked.
+   */
+  private async isBlockedByNativePresentation(): Promise<boolean> {
+    const plugin = this.plugin;
+    if (plugin?.getFullScreenAdState) {
+      try {
+        const state = await withTimeout(
+          plugin.getFullScreenAdState(),
+          this.nativeStateQueryTimeoutMs,
+          'Native full-screen ad state check timed out.',
+        );
+        if (state?.requestCorrelation) {
+          this.nativeReportsRequestIds = true;
+        }
+        if (state?.showing) {
+          return true;
+        }
+        // Native definitively confirmed no full-screen ad is showing: safely reconcile stale guard.
+        if (this.activeNativePresentation) {
+          const stale = this.activeNativePresentation;
+          this.activeNativePresentation = null;
+          stale.releaseLifecycle();
+        }
+        return false;
+      } catch {
+        // State unknown: fail closed if we believe a native full-screen ad may still be open.
+        return this.activeNativePresentation !== null;
+      }
+    }
+    return this.activeNativePresentation !== null;
   }
 
   public async initialize(): Promise<void> {
@@ -222,21 +433,30 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
 
     this.initPromise = (async () => {
       try {
-        const plugin = await this.pluginLoader();
+        const plugin = await withTimeout(
+          this.pluginLoader(),
+          this.pluginLoadTimeoutMs,
+          'AdMob plugin failed to load in time.',
+        );
         this.plugin = plugin;
 
-        await plugin.initialize({
-          initializeForTesting: this.isTesting,
-          coarseLocationCollectionEnabled: false,
-          tagForChildDirectedTreatment: false,
-          tagForUnderAgeOfConsent: false,
-          maxAdContentRating: 'General',
-        });
+        await withTimeout(
+          plugin.initialize({
+            initializeForTesting: this.isTesting,
+            coarseLocationCollectionEnabled: false,
+            tagForChildDirectedTreatment: false,
+            tagForUnderAgeOfConsent: false,
+            maxAdContentRating: 'General',
+          }),
+          this.initTimeoutMs,
+          'AdMob SDK initialization timed out.',
+        );
         this.sdkInitialized = true;
 
         await this.refreshUmpConsent(plugin, {force: true});
       } catch {
         this.sdkInitialized = false;
+        this.plugin = null;
         this.consentResolved = false;
         this.consentState = {
           checked: false,
@@ -304,7 +524,11 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
     this.lastConsentAttemptAt = now;
     this.consentPromise = (async () => {
       try {
-        let info = await plugin.requestConsentInfo({tagForUnderAgeOfConsent: false});
+        let info = await withTimeout(
+          plugin.requestConsentInfo({tagForUnderAgeOfConsent: false}),
+          this.consentInfoTimeoutMs,
+          'UMP consent info request timed out.',
+        );
         const initialPrivacyReq = info?.privacyOptionsRequirementStatus;
 
         // AdConsentExecutor.showConsentForm() delegates directly to Google's
@@ -315,7 +539,11 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
           !info?.canRequestAds || info?.status === 'REQUIRED' || info?.status === 'UNKNOWN';
 
         if (needsFormCheck) {
-          const formResult = await plugin.showConsentForm();
+          const formResult = await withTimeout(
+            plugin.showConsentForm(),
+            this.consentFormTimeoutMs,
+            'UMP consent form timed out.',
+          );
           if (formResult) {
             info = {
               ...info,
@@ -346,7 +574,7 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
         // Default to non-personalized ads unless UMP explicitly reports OBTAINED.
         this.preferNonPersonalizedAds = status !== 'OBTAINED';
       } catch {
-        // Fail closed on any UMP/Activity/network error, but allow safe retry later.
+        // Fail closed on any UMP/Activity/network/timeout error, but allow safe retry later.
         this.consentResolved = false;
         this.consentState = {
           checked: false,
@@ -370,7 +598,11 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
     try {
       await this.initialize();
       if (!this.plugin) return false;
-      await this.plugin.showPrivacyOptionsForm();
+      await withTimeout(
+        this.plugin.showPrivacyOptionsForm(),
+        this.privacyOptionsTimeoutMs,
+        'UMP privacy options form timed out.',
+      );
       await this.refreshUmpConsent(this.plugin, {force: true});
       return true;
     } catch {
@@ -402,7 +634,7 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
         shown: false,
         rewarded: false,
         reason: 'in_progress',
-        message: 'Another ad is already displaying.',
+        message: 'Another ad is already loading. Please wait a moment.',
       };
     }
 
@@ -419,9 +651,29 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
       };
     }
 
+    if (await this.isBlockedByNativePresentation()) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'in_progress',
+        message: 'Another ad is already displaying. Please close it first.',
+      };
+    }
+
     this.inFlight = true;
-    const handles: PluginListenerHandleLike[] = [];
+    const requestId = generateAdRequestId('interstitial');
+    const uiHandles: PluginListenerHandleLike[] = [];
+    const lifecycleHandles: PluginListenerHandleLike[] = [];
+    let uiDisposed = false;
+    let lifecycleDisposed = false;
     let loadTimer: ReturnType<typeof setTimeout> | null = null;
+    let showTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const releaseLifecycle = () => {
+      if (lifecycleDisposed) return;
+      lifecycleDisposed = true;
+      void this.cleanupHandles(lifecycleHandles);
+    };
 
     try {
       const consent = await this.ensureConsentReady();
@@ -446,6 +698,15 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
         };
       }
 
+      if (await this.isBlockedByNativePresentation()) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'in_progress',
+          message: 'Another ad is already displaying. Please close it first.',
+        };
+      }
+
       let settled = false;
       let adShown = false;
 
@@ -453,54 +714,118 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
         const settle = (result: AdShowResult) => {
           if (settled) return;
           settled = true;
+          uiDisposed = true;
           if (loadTimer) {
             clearTimeout(loadTimer);
             loadTimer = null;
           }
+          if (showTimer) {
+            clearTimeout(showTimer);
+            showTimer = null;
+          }
           resolve(result);
         };
 
-        const register = async () => {
-          handles.push(
-            await plugin.addListener(INTERSTITIAL_EVENTS.showed, () => {
-              adShown = true;
-              if (loadTimer) {
-                clearTimeout(loadTimer);
-                loadTimer = null;
+        const startShowTimer = () => {
+          if (settled || showTimer) return;
+          showTimer = setTimeout(() => {
+            // UI watchdog ONLY: do NOT release activeNativePresentation or lifecycle listeners,
+            // because the native interstitial may still be visible on screen.
+            if (this.activeNativePresentation?.requestId === requestId) {
+              this.activeNativePresentation.uiTimedOut = true;
+            }
+            settle({
+              shown: adShown,
+              rewarded: false,
+              reason: 'failed',
+              message: 'The ad is taking longer than expected. Please close it if it is still open.',
+            });
+          }, this.interstitialShowTimeoutMs);
+        };
+
+        const registerListener = async (
+          eventName: string,
+          bucket: PluginListenerHandleLike[],
+          isDisposed: () => boolean,
+          cb: (data?: unknown) => void,
+        ) => {
+          const handlePromise = plugin.addListener(eventName, (data) => {
+            if (isDisposed()) return;
+            if (!this.matchesRequest(data, requestId)) return;
+            cb(data);
+          });
+          handlePromise
+            .then((handle) => {
+              if (isDisposed()) {
+                void handle.remove().catch(() => {});
               }
-            }),
-          );
+            })
+            .catch(() => {});
+          const handle = await handlePromise;
+          if (!isDisposed()) {
+            bucket.push(handle);
+          }
+        };
 
-          handles.push(
-            await plugin.addListener(INTERSTITIAL_EVENTS.dismissed, () => {
-              settle({
-                shown: true,
-                rewarded: false,
-                message: 'Interstitial dismissed.',
-              });
-            }),
-          );
+        const register = async () => {
+          await registerListener(INTERSTITIAL_EVENTS.showed, uiHandles, () => uiDisposed, () => {
+            adShown = true;
+            if (this.activeNativePresentation?.requestId === requestId) {
+              this.activeNativePresentation.adShown = true;
+            }
+            if (loadTimer) {
+              clearTimeout(loadTimer);
+              loadTimer = null;
+            }
+            startShowTimer();
+          });
 
-          handles.push(
-            await plugin.addListener(INTERSTITIAL_EVENTS.failedToLoad, () => {
+          await registerListener(
+            INTERSTITIAL_EVENTS.failedToLoad,
+            uiHandles,
+            () => uiDisposed,
+            () => {
+              this.releaseNativePresentationIfOwned(requestId);
               settle({
                 shown: false,
                 rewarded: false,
                 reason: 'provider_unavailable',
                 message: 'Interstitial ad unavailable.',
               });
-            }),
+            },
           );
 
-          handles.push(
-            await plugin.addListener(INTERSTITIAL_EVENTS.failedToShow, () => {
-              settle({
-                shown: false,
-                rewarded: false,
-                reason: 'failed',
-                message: 'Interstitial ad could not be shown.',
-              });
-            }),
+          await registerListener(
+            INTERSTITIAL_EVENTS.dismissed,
+            lifecycleHandles,
+            () => lifecycleDisposed,
+            () => {
+              this.releaseNativePresentationIfOwned(requestId);
+              if (!settled) {
+                settle({
+                  shown: true,
+                  rewarded: false,
+                  message: 'Interstitial dismissed.',
+                });
+              }
+            },
+          );
+
+          await registerListener(
+            INTERSTITIAL_EVENTS.failedToShow,
+            lifecycleHandles,
+            () => lifecycleDisposed,
+            () => {
+              this.releaseNativePresentationIfOwned(requestId);
+              if (!settled) {
+                settle({
+                  shown: false,
+                  rewarded: false,
+                  reason: 'failed',
+                  message: 'Interstitial ad could not be shown.',
+                });
+              }
+            },
           );
         };
 
@@ -518,14 +843,55 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
             if (settled) return;
             await plugin.prepareInterstitial({
               adId,
+              requestId,
               isTesting: useTesting,
               npa: this.preferNonPersonalizedAds,
               immersiveMode: true,
             });
             if (settled) return;
-            await plugin.showInterstitial({adId});
+
+            if (await this.isBlockedByNativePresentation()) {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'in_progress',
+                message: 'Another ad is already displaying. Please close it first.',
+              });
+              return;
+            }
+
+            if (loadTimer) {
+              clearTimeout(loadTimer);
+              loadTimer = null;
+            }
+
+            this.activeNativePresentation = {
+              requestId,
+              format: 'interstitial',
+              adShown: false,
+              startedAtMs: Date.now(),
+              uiTimedOut: false,
+              releaseLifecycle,
+            };
+            startShowTimer();
+
+            await plugin.showInterstitial({adId, requestId});
           })
-          .catch(() => {
+          .catch((err: unknown) => {
+            const errCode =
+              typeof err === 'object' && err !== null && 'code' in err
+                ? String((err as {code?: unknown}).code ?? '')
+                : '';
+            this.releaseNativePresentationIfOwned(requestId);
+            if (ALREADY_SHOWING_ERROR_CODES.has(errCode)) {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'in_progress',
+                message: 'Another ad is already displaying. Please close it first.',
+              });
+              return;
+            }
             settle({
               shown: adShown,
               rewarded: false,
@@ -537,8 +903,15 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
 
       return await resultPromise;
     } finally {
+      uiDisposed = true;
       if (loadTimer) clearTimeout(loadTimer);
-      await Promise.allSettled(handles.map((handle) => handle.remove()));
+      if (showTimer) clearTimeout(showTimer);
+      await this.cleanupHandles(uiHandles);
+      // Only release lifecycle listeners if native presentation is no longer open for this request.
+      if (this.activeNativePresentation?.requestId !== requestId) {
+        lifecycleDisposed = true;
+        await this.cleanupHandles(lifecycleHandles);
+      }
       this.inFlight = false;
     }
   }
@@ -562,10 +935,30 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
       };
     }
 
+    if (await this.isBlockedByNativePresentation()) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'in_progress',
+        message: 'An ad is already displaying. Please close it first.',
+      };
+    }
+
     this.inFlight = true;
-    const handles: PluginListenerHandleLike[] = [];
+    const requestId = generateAdRequestId('rewarded');
+    const uiHandles: PluginListenerHandleLike[] = [];
+    const lifecycleHandles: PluginListenerHandleLike[] = [];
+    let uiDisposed = false;
+    let lifecycleDisposed = false;
     let loadTimer: ReturnType<typeof setTimeout> | null = null;
+    let showTimer: ReturnType<typeof setTimeout> | null = null;
     let dismissTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const releaseLifecycle = () => {
+      if (lifecycleDisposed) return;
+      lifecycleDisposed = true;
+      void this.cleanupHandles(lifecycleHandles);
+    };
 
     try {
       const consent = await this.ensureConsentReady();
@@ -590,6 +983,15 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
         };
       }
 
+      if (await this.isBlockedByNativePresentation()) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'in_progress',
+          message: 'An ad is already displaying. Please close it first.',
+        };
+      }
+
       const adId = this.isTesting || testMode ? ADMOB_TEST_IDS.rewardedAdUnitId : this.rewardedAdUnitId;
       const useTesting = this.isTesting || testMode;
 
@@ -601,9 +1003,14 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
         const settle = (result: AdShowResult) => {
           if (settled) return;
           settled = true;
+          uiDisposed = true;
           if (loadTimer) {
             clearTimeout(loadTimer);
             loadTimer = null;
+          }
+          if (showTimer) {
+            clearTimeout(showTimer);
+            showTimer = null;
           }
           if (dismissTimer) {
             clearTimeout(dismissTimer);
@@ -612,29 +1019,93 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
           resolve(result);
         };
 
+        const startShowTimer = () => {
+          if (settled || showTimer) return;
+          showTimer = setTimeout(() => {
+            // UI watchdog ONLY: keep activeNativePresentation and dismissed/failedToShow listeners
+            // alive until the native ad actually closes or fails to show.
+            if (this.activeNativePresentation?.requestId === requestId) {
+              this.activeNativePresentation.uiTimedOut = true;
+            }
+            if (rewardEarned) {
+              settle({
+                shown: true,
+                rewarded: true,
+                message: 'Verified AdMob reward received.',
+              });
+              return;
+            }
+            settle({
+              shown: adShown,
+              rewarded: false,
+              reason: 'failed',
+              message: 'The ad is taking longer than expected. Please close it if it is still open.',
+            });
+          }, this.showTimeoutMs);
+        };
+
+        const registerListener = async (
+          eventName: string,
+          bucket: PluginListenerHandleLike[],
+          isDisposed: () => boolean,
+          cb: (data?: unknown) => void,
+        ) => {
+          const handlePromise = plugin.addListener(eventName, (data) => {
+            if (isDisposed()) return;
+            if (!this.matchesRequest(data, requestId)) return;
+            cb(data);
+          });
+          handlePromise
+            .then((handle) => {
+              if (isDisposed()) {
+                void handle.remove().catch(() => {});
+              }
+            })
+            .catch(() => {});
+          const handle = await handlePromise;
+          if (!isDisposed()) {
+            bucket.push(handle);
+          }
+        };
+
         const register = async () => {
-          handles.push(
-            await plugin.addListener(REWARD_EVENTS.showed, () => {
-              adShown = true;
-              if (loadTimer) {
-                clearTimeout(loadTimer);
-                loadTimer = null;
-              }
-            }),
-          );
+          await registerListener(REWARD_EVENTS.showed, uiHandles, () => uiDisposed, () => {
+            adShown = true;
+            if (this.activeNativePresentation?.requestId === requestId) {
+              this.activeNativePresentation.adShown = true;
+            }
+            if (loadTimer) {
+              clearTimeout(loadTimer);
+              loadTimer = null;
+            }
+            startShowTimer();
+          });
 
-          handles.push(
-            await plugin.addListener(REWARD_EVENTS.rewarded, (data) => {
-              const reward = data as AdMobRewardEventLike | undefined;
-              // Guard against duplicate reward callbacks: flip true at most once per ad view.
-              if (!rewardEarned && (reward?.amount ?? 0) > 0) {
-                rewardEarned = true;
-              }
-            }),
-          );
+          await registerListener(REWARD_EVENTS.rewarded, uiHandles, () => uiDisposed, (data) => {
+            const reward = data as AdMobRewardEventLike | undefined;
+            // Guard against duplicate reward callbacks: flip true at most once per request.
+            if (!settled && !rewardEarned && (reward?.amount ?? 0) > 0) {
+              rewardEarned = true;
+            }
+          });
 
-          handles.push(
-            await plugin.addListener(REWARD_EVENTS.dismissed, () => {
+          await registerListener(REWARD_EVENTS.failedToLoad, uiHandles, () => uiDisposed, () => {
+            this.releaseNativePresentationIfOwned(requestId);
+            settle({
+              shown: false,
+              rewarded: false,
+              reason: 'provider_unavailable',
+              message: 'No ad is available right now. Please try again later.',
+            });
+          });
+
+          await registerListener(
+            REWARD_EVENTS.dismissed,
+            lifecycleHandles,
+            () => lifecycleDisposed,
+            () => {
+              this.releaseNativePresentationIfOwned(requestId);
+              if (settled) return;
               if (rewardEarned) {
                 settle({
                   shown: true,
@@ -649,29 +1120,23 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
                   message: 'Ad was closed before completion, so no revive was granted.',
                 });
               }
-            }),
+            },
           );
 
-          handles.push(
-            await plugin.addListener(REWARD_EVENTS.failedToLoad, () => {
-              settle({
-                shown: false,
-                rewarded: false,
-                reason: 'provider_unavailable',
-                message: 'No ad is available right now. Please try again later.',
-              });
-            }),
-          );
-
-          handles.push(
-            await plugin.addListener(REWARD_EVENTS.failedToShow, () => {
+          await registerListener(
+            REWARD_EVENTS.failedToShow,
+            lifecycleHandles,
+            () => lifecycleDisposed,
+            () => {
+              this.releaseNativePresentationIfOwned(requestId);
+              if (settled) return;
               settle({
                 shown: false,
                 rewarded: false,
                 reason: 'failed',
                 message: 'Unable to play the ad right now. Please try again later.',
               });
-            }),
+            },
           );
         };
 
@@ -689,16 +1154,43 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
             if (settled) return;
             await plugin.prepareRewardVideoAd({
               adId,
+              requestId,
               isTesting: useTesting,
               npa: this.preferNonPersonalizedAds,
               immersiveMode: true,
             });
             if (settled) return;
 
-            const rewardItem = await plugin.showRewardVideoAd({adId});
+            if (await this.isBlockedByNativePresentation()) {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'in_progress',
+                message: 'An ad is already displaying. Please close it first.',
+              });
+              return;
+            }
+
+            if (loadTimer) {
+              clearTimeout(loadTimer);
+              loadTimer = null;
+            }
+
+            this.activeNativePresentation = {
+              requestId,
+              format: 'rewarded',
+              adShown: false,
+              startedAtMs: Date.now(),
+              uiTimedOut: false,
+              releaseLifecycle,
+            };
+            startShowTimer();
+
+            const rewardItem = await plugin.showRewardVideoAd({adId, requestId});
             // In @capacitor-community/admob v9, showRewardVideoAd resolves on user earned reward
-            // before Dismissed fires. Record reward idempotently and allow Dismissed to finish cleanly.
-            if (!rewardEarned && (rewardItem?.amount ?? 0) > 0) {
+            // before Dismissed fires. Record reward idempotently strictly while UI is still active
+            // and keep activeNativePresentation locked until native Dismissed fires.
+            if (!settled && !rewardEarned && (rewardItem?.amount ?? 0) > 0) {
               rewardEarned = true;
             }
             if (rewardEarned && !settled) {
@@ -716,6 +1208,16 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
               typeof err === 'object' && err !== null && 'code' in err
                 ? String((err as {code?: unknown}).code ?? '')
                 : '';
+            this.releaseNativePresentationIfOwned(requestId);
+            if (ALREADY_SHOWING_ERROR_CODES.has(errCode)) {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'in_progress',
+                message: 'An ad is already displaying. Please wait a moment.',
+              });
+              return;
+            }
             if (errCode === 'REWARDED_AD_CANCELLED') {
               settle({
                 shown: adShown,
@@ -736,9 +1238,16 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
 
       return await resultPromise;
     } finally {
+      uiDisposed = true;
       if (loadTimer) clearTimeout(loadTimer);
+      if (showTimer) clearTimeout(showTimer);
       if (dismissTimer) clearTimeout(dismissTimer);
-      await Promise.allSettled(handles.map((handle) => handle.remove()));
+      await this.cleanupHandles(uiHandles);
+      // Only release lifecycle listeners if native presentation is no longer open for this request.
+      if (this.activeNativePresentation?.requestId !== requestId) {
+        lifecycleDisposed = true;
+        await this.cleanupHandles(lifecycleHandles);
+      }
       this.inFlight = false;
     }
   }

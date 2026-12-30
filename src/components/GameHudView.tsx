@@ -95,13 +95,23 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
   const [reviveUsedThisRun, setReviveUsedThisRun] = useState(false);
   const reviveGrantedRef = useRef(false);
   const transitionLockRef = useRef(false);
+  const mountedRef = useRef(true);
+  const runTokenRef = useRef(0);
 
   const world = getWorldById(level.worldId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const parent = containerRef.current;
     if (!parent) return;
 
+    runTokenRef.current += 1;
     setOutcome(null);
     setEvoToast(null);
     setAdMessage(null);
@@ -160,22 +170,52 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
 
   const handleNext = async () => {
     if (transitionLockRef.current || adLoading) return;
+    const token = runTokenRef.current;
     transitionLockRef.current = true;
     setAdLoading(true);
+    setAdMessage(null);
+    let blockNavigation = false;
+    let blockMessage: string | null = null;
     try {
-      await adService.showInterstitialAtTransition('interstitial_level_end');
+      if (await adService.reconcileNativePresentation()) {
+        blockNavigation = true;
+        blockMessage = 'Please finish closing the ad, then tap Next Level again.';
+        return;
+      }
+      const res = await adService.showInterstitialAtTransition('interstitial_level_end');
+      if (adService.isNativeFullScreenAdOpen() || res.reason === 'in_progress') {
+        blockNavigation = true;
+        blockMessage =
+          res.message || 'Please finish closing the ad, then tap Next Level again.';
+      }
+    } catch {
+      if (adService.isNativeFullScreenAdOpen()) {
+        blockNavigation = true;
+        blockMessage = 'Please finish closing the ad, then tap Next Level again.';
+      }
     } finally {
-      setAdLoading(false);
-      onNextLevel();
+      if (mountedRef.current && runTokenRef.current === token) {
+        setAdLoading(false);
+        if (blockNavigation) {
+          transitionLockRef.current = false;
+          setAdMessage(blockMessage);
+        } else {
+          onNextLevel();
+        }
+      } else {
+        transitionLockRef.current = false;
+      }
     }
   };
 
   const handleRewardedDouble = async () => {
     if (!outcome || bonusClaimed || adLoading) return;
+    const token = runTokenRef.current;
     setAdLoading(true);
     setAdMessage(null);
     try {
       const res = await adService.showRewarded('rewarded_double_coins');
+      if (!mountedRef.current || runTokenRef.current !== token) return;
       if (res.rewarded) {
         setBonusClaimed(true);
         onAwardAdBonus(outcome.totalCoinsAwarded, `2x Level Bonus · Lvl ${level.levelNumber}`);
@@ -183,17 +223,25 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
       } else {
         setAdMessage(res.message);
       }
+    } catch {
+      if (mountedRef.current && runTokenRef.current === token) {
+        setAdMessage('No ad is available right now. Please try again later.');
+      }
     } finally {
-      setAdLoading(false);
+      if (mountedRef.current && runTokenRef.current === token) {
+        setAdLoading(false);
+      }
     }
   };
 
   const handleRewardedContinue = async () => {
     if (adLoading || reviveUsedThisRun || reviveGrantedRef.current) return;
+    const token = runTokenRef.current;
     setAdLoading(true);
     setAdMessage(null);
     try {
       const res = await adService.showRewarded('rewarded_continue');
+      if (!mountedRef.current || runTokenRef.current !== token) return;
       if (res.rewarded && !reviveGrantedRef.current) {
         reviveGrantedRef.current = true;
         setReviveUsedThisRun(true);
@@ -204,9 +252,13 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
         setAdMessage(res.message);
       }
     } catch {
-      setAdMessage('No ad is available right now. Please try again later.');
+      if (mountedRef.current && runTokenRef.current === token) {
+        setAdMessage('No ad is available right now. Please try again later.');
+      }
     } finally {
-      setAdLoading(false);
+      if (mountedRef.current && runTokenRef.current === token) {
+        setAdLoading(false);
+      }
     }
   };
 
