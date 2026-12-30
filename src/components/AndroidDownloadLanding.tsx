@@ -41,25 +41,29 @@ export const AndroidDownloadLanding: React.FC<AndroidDownloadLandingProps> = ({l
   };
 
   return (
-    <div className="relative flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-hidden bg-[#190F24] px-6 py-12 text-white">
-      {/* Subtle complementary radial backdrop glows matching Mochi Puff palette */}
+    <div className="relative flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-hidden bg-[#101C42] px-6 py-12 text-white">
+      {/* Subtle complementary radial backdrop glows matching the official EvoBites logo */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -top-28 left-1/2 h-96 w-96 -translate-x-1/2 rounded-full bg-[#FF6B9A]/26 blur-3xl"
+        className="pointer-events-none absolute -top-28 left-1/2 h-96 w-96 -translate-x-1/2 rounded-full bg-[#3B6DF5]/28 blur-3xl"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -bottom-24 right-0 h-80 w-80 rounded-full bg-[#FFB703]/16 blur-3xl"
+        className="pointer-events-none absolute top-1/3 left-1/2 h-64 w-64 -translate-x-1/2 rounded-full bg-[#FF6B9A]/18 blur-3xl"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -bottom-24 right-0 h-80 w-80 rounded-full bg-[#FFB703]/14 blur-3xl"
       />
 
       <main className="relative z-10 flex w-full max-w-sm flex-col items-center text-center">
-        {/* Official EvoBites Mascot / Logo (Mochi Puff) */}
+        {/* Official EvoBites Logo */}
         <div className="animate-float-gentle flex items-center justify-center">
           <img
             src="/assets/evobites-logo.png"
             alt="EvoBites"
             referrerPolicy="no-referrer"
-            className="h-60 w-60 object-contain drop-shadow-[0_22px_40px_rgba(255,107,154,0.34)] sm:h-68 sm:w-68"
+            className="h-64 w-auto max-w-[300px] object-contain drop-shadow-[0_20px_38px_rgba(12,26,76,0.55)] sm:h-72 sm:max-w-[340px]"
           />
         </div>
 

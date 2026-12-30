@@ -304,7 +304,7 @@ export default function App() {
               src="/assets/evobites-logo.png"
               alt="EvoBites"
               referrerPolicy="no-referrer"
-              className="h-40 w-40 animate-float-gentle object-contain"
+              className="h-44 w-auto max-w-[240px] animate-float-gentle object-contain drop-shadow-[0_10px_24px_rgba(27,55,145,0.18)]"
             />
             <span>{t.loading}</span>
           </div>
