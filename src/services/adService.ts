@@ -1,8 +1,10 @@
+
 import {ADMOB_INTERSTITIAL_POLICY, resolveAdMobRuntimeConfig} from '../config/admobConfig';
 import type {ConsentStatus} from '../types/game';
 import type {DeviceInfo} from './deviceService';
 
 export type AdProviderMode = 'disabled' | 'web' | 'admob';
+
 export type AdPlacement =
   | 'banner_menu'
   | 'interstitial_level_end'
@@ -57,7 +59,6 @@ export interface AdProviderAdapter {
 }
 
 const DEFAULT_AD_CONFIG: AdConfig = {
-  // Monetization stays disabled until valid credentials are supplied or native Android AdMob initializes
   provider: 'disabled',
   testMode: true,
   interstitialCooldownMs: ADMOB_INTERSTITIAL_POLICY.cooldownMs,
@@ -71,13 +72,17 @@ const DEFAULT_AD_CONFIG: AdConfig = {
 };
 
 function loadConfigFromEnv(): AdConfig {
-  const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env ?? {};
+  const env = (import.meta as unknown as {
+    env?: Record<string, string | undefined>;
+  }).env ?? {};
+
   const requested = env.VITE_AD_PROVIDER;
   const provider: AdProviderMode =
     requested === 'web' || requested === 'admob' ? requested : 'disabled';
 
   const admob = resolveAdMobRuntimeConfig(env);
   const testMode = env.VITE_AD_TEST_MODE !== 'false';
+
   return {
     ...DEFAULT_AD_CONFIG,
     provider,
@@ -104,14 +109,19 @@ export class AdService {
   private config: AdConfig;
   private adapter: AdProviderAdapter | null = null;
   private consentStatus: ConsentStatus = 'unknown';
+
   private lastInterstitialAt = 0;
   private lastRewardedAt = 0;
   private levelsSinceInterstitial = 0;
+
   private rewardedInFlight = false;
   private interstitialInFlight = false;
   private platformInitStarted = false;
 
-  constructor(config: AdConfig = loadConfigFromEnv(), adapter: AdProviderAdapter | null = null) {
+  constructor(
+    config: AdConfig = loadConfigFromEnv(),
+    adapter: AdProviderAdapter | null = null,
+  ) {
     this.config = config;
     this.adapter = adapter;
   }
@@ -141,17 +151,19 @@ export class AdService {
   }
 
   /**
-   * Initializes Google AdMob strictly inside an installed native Android Capacitor APK.
-   * Never initializes or loads native SDK code on Android browsers, iOS/iPadOS, or desktop.
-   * Never auto-displays an ad at launch.
+   * Initializes Google AdMob strictly inside an installed native Android APK.
+   * UMP consent is checked by the adapter before any ad request is allowed.
+   * Native SDK initialization and consent failures never block gameplay.
    */
   public async initializeForPlatform(device: DeviceInfo): Promise<void> {
     if (!device.isNativeAndroid || this.platformInitStarted) {
       return;
     }
+
     this.platformInitStarted = true;
 
     const admob = resolveAdMobRuntimeConfig();
+
     this.config = {
       ...this.config,
       provider: 'admob',
@@ -163,45 +175,75 @@ export class AdService {
 
     try {
       const {CapacitorAdMobAdapter} = await import('./adAdapters');
+
       const adapter = new CapacitorAdMobAdapter({
         rewardedAdUnitId: admob.rewardedAdUnitId,
         interstitialAdUnitId: admob.interstitialAdUnitId,
         isTesting: admob.isTesting,
       });
+
       this.adapter = adapter;
+
       await adapter.initialize();
     } catch {
-      // Keep gameplay completely unblocked if native AdMob fails to initialize.
+      // Ad initialization failure must never prevent normal gameplay.
     }
   }
 
   public hasValidCredentials(): boolean {
-    if (this.config.provider === 'disabled') return false;
+    if (this.config.provider === 'disabled') {
+      return false;
+    }
+
     if (this.config.provider === 'web') {
       return Boolean(this.config.webPublisherId);
     }
-    return Boolean(this.config.admobAppId && this.config.admobRewardedId);
+
+    return Boolean(
+      this.config.admobAppId && this.config.admobRewardedId,
+    );
   }
 
+  /**
+   * Android:
+   * Google's UMP SDK is the sole authority for ad-request permission.
+   *
+   * Legacy game-save values such as "essential_only" and "accepted"
+   * are intentionally not used to override the current UMP result.
+   *
+   * Other platforms retain their existing local consent behavior.
+   */
   public canRequestAdsWithConsent(): boolean {
-    // Explicit user opt-out in Settings always blocks ads across all platforms.
-    if (this.consentStatus === 'essential_only') return false;
-    if (this.consentStatus === 'accepted') return true;
+    if (this.config.provider === 'admob') {
+      const external = this.adapter?.getExternalConsentState?.();
 
-    // On native Android, Google's UMP SDK provides authoritative EEA/UK consent state.
-    const external = this.adapter?.getExternalConsentState?.();
-    if (external?.checked) {
-      return external.canRequestAds;
+      return Boolean(
+        external?.checked && external.canRequestAds,
+      );
     }
+
+    if (this.consentStatus === 'essential_only') {
+      return false;
+    }
+
+    if (this.consentStatus === 'accepted') {
+      return true;
+    }
+
     return false;
   }
 
   public isPrivacyOptionsRequired(): boolean {
-    return Boolean(this.adapter?.getExternalConsentState?.()?.privacyOptionsRequired);
+    return Boolean(
+      this.adapter?.getExternalConsentState?.()?.privacyOptionsRequired,
+    );
   }
 
   public async openPrivacyOptionsForm(): Promise<boolean> {
-    if (!this.adapter?.showPrivacyOptionsForm) return false;
+    if (!this.adapter?.showPrivacyOptionsForm) {
+      return false;
+    }
+
     try {
       return await this.adapter.showPrivacyOptionsForm();
     } catch {
@@ -219,44 +261,88 @@ export class AdService {
   }
 
   public isNativeRewardedReviveReady(): boolean {
-    return this.config.provider === 'admob' && this.isMonetizationActive();
+    return (
+      this.config.provider === 'admob' &&
+      this.isMonetizationActive()
+    );
   }
 
   public getRewardedAvailabilityMessage(): string {
-    if (this.config.provider === 'disabled' || !this.hasValidCredentials()) {
+    if (
+      this.config.provider === 'disabled' ||
+      !this.hasValidCredentials()
+    ) {
       return 'No ad is available right now. You can keep playing normally.';
     }
+
     if (!this.canRequestAdsWithConsent()) {
       return 'Ads are currently unavailable due to your privacy settings.';
     }
+
     if (!this.adapter?.isAvailable()) {
       return 'No ad is ready right now. Please try again later.';
     }
+
     return 'Watch a short ad to claim this optional bonus.';
   }
 
-  public canShowInterstitial(nowMs = Date.now()): {allowed: boolean; reason?: AdShowResult['reason']} {
-    if (this.config.provider === 'disabled') return {allowed: false, reason: 'disabled'};
-    if (!this.hasValidCredentials()) return {allowed: false, reason: 'missing_credentials'};
-    if (this.config.provider === 'admob' && !this.config.testMode && !this.config.admobInterstitialId) {
+  public canShowInterstitial(
+    nowMs = Date.now(),
+  ): {allowed: boolean; reason?: AdShowResult['reason']} {
+    if (this.config.provider === 'disabled') {
+      return {allowed: false, reason: 'disabled'};
+    }
+
+    if (!this.hasValidCredentials()) {
       return {allowed: false, reason: 'missing_credentials'};
     }
-    if (!this.canRequestAdsWithConsent()) return {allowed: false, reason: 'consent_required'};
+
+    if (
+      this.config.provider === 'admob' &&
+      !this.config.testMode &&
+      !this.config.admobInterstitialId
+    ) {
+      return {allowed: false, reason: 'missing_credentials'};
+    }
+
+    if (!this.canRequestAdsWithConsent()) {
+      return {allowed: false, reason: 'consent_required'};
+    }
+
     if (this.rewardedInFlight || this.interstitialInFlight) {
       return {allowed: false, reason: 'in_progress'};
     }
-    if (this.levelsSinceInterstitial < this.config.minLevelsBetweenInterstitials) {
+
+    if (
+      this.levelsSinceInterstitial <
+      this.config.minLevelsBetweenInterstitials
+    ) {
       return {allowed: false, reason: 'cooldown_active'};
     }
-    if (this.lastInterstitialAt > 0 && nowMs - this.lastInterstitialAt < this.config.interstitialCooldownMs) {
+
+    if (
+      this.lastInterstitialAt > 0 &&
+      nowMs - this.lastInterstitialAt <
+        this.config.interstitialCooldownMs
+    ) {
       return {allowed: false, reason: 'cooldown_active'};
     }
+
     const postRewardedCooldownMs =
-      this.config.postRewardedInterstitialCooldownMs ?? ADMOB_INTERSTITIAL_POLICY.postRewardedCooldownMs;
-    if (this.lastRewardedAt > 0 && nowMs - this.lastRewardedAt < postRewardedCooldownMs) {
+      this.config.postRewardedInterstitialCooldownMs ??
+      ADMOB_INTERSTITIAL_POLICY.postRewardedCooldownMs;
+
+    if (
+      this.lastRewardedAt > 0 &&
+      nowMs - this.lastRewardedAt < postRewardedCooldownMs
+    ) {
       return {allowed: false, reason: 'cooldown_active'};
     }
-    if (!this.adapter?.isAvailable()) return {allowed: false, reason: 'provider_unavailable'};
+
+    if (!this.adapter?.isAvailable()) {
+      return {allowed: false, reason: 'provider_unavailable'};
+    }
+
     return {allowed: true};
   }
 
@@ -265,6 +351,7 @@ export class AdService {
     nowMs = Date.now(),
   ): Promise<AdShowResult> {
     const check = this.canShowInterstitial(nowMs);
+
     if (!check.allowed || !this.adapter) {
       return {
         shown: false,
@@ -275,13 +362,19 @@ export class AdService {
     }
 
     this.interstitialInFlight = true;
+
     try {
-      const res = await this.adapter.showInterstitial(placement, this.config.testMode);
-      if (res.shown) {
+      const result = await this.adapter.showInterstitial(
+        placement,
+        this.config.testMode,
+      );
+
+      if (result.shown) {
         this.lastInterstitialAt = nowMs;
         this.levelsSinceInterstitial = 0;
       }
-      return res;
+
+      return result;
     } catch {
       return {
         shown: false,
@@ -294,8 +387,10 @@ export class AdService {
     }
   }
 
-  public async showRewarded(placement: AdPlacement, nowMs = Date.now()): Promise<AdShowResult> {
-    // Strict rule: never simulate an ad view or grant unverified rewards
+  public async showRewarded(
+    placement: AdPlacement,
+    nowMs = Date.now(),
+  ): Promise<AdShowResult> {
     if (this.config.provider === 'disabled') {
       return {
         shown: false,
@@ -304,6 +399,7 @@ export class AdService {
         message: 'No ad is available right now. You can keep playing normally.',
       };
     }
+
     if (!this.hasValidCredentials()) {
       return {
         shown: false,
@@ -312,6 +408,7 @@ export class AdService {
         message: 'No ad is available right now. You can keep playing normally.',
       };
     }
+
     if (!this.canRequestAdsWithConsent()) {
       return {
         shown: false,
@@ -320,6 +417,7 @@ export class AdService {
         message: 'Ads are currently unavailable due to your privacy settings.',
       };
     }
+
     if (!this.adapter || !this.adapter.isAvailable()) {
       return {
         shown: false,
@@ -328,6 +426,7 @@ export class AdService {
         message: 'No ad is available right now. You can keep playing normally.',
       };
     }
+
     if (this.rewardedInFlight || this.interstitialInFlight) {
       return {
         shown: false,
@@ -338,19 +437,28 @@ export class AdService {
     }
 
     this.rewardedInFlight = true;
+
     try {
-      const res = await this.adapter.showRewarded(placement, this.config.testMode);
-      if (res.shown) {
+      const result = await this.adapter.showRewarded(
+        placement,
+        this.config.testMode,
+      );
+
+      if (result.shown) {
         this.lastRewardedAt = nowMs;
       }
-      if (!res.rewarded) {
+
+      if (!result.rewarded) {
         return {
-          shown: res.shown,
+          shown: result.shown,
           rewarded: false,
-          reason: res.reason ?? 'skipped',
-          message: res.message || 'Ad was not completed, so no bonus was awarded.',
+          reason: result.reason ?? 'skipped',
+          message:
+            result.message ||
+            'Ad was not completed, so no bonus was awarded.',
         };
       }
+
       return {
         shown: true,
         rewarded: true,
