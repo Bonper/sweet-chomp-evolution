@@ -203,19 +203,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {!device.isNativeAndroid && (
-            <button
-              type="button"
-              onClick={() => handleConsentChange('essential_only')}
-              className={`min-h-[44px] rounded-xl px-4 text-xs font-bold transition ${
-                settings.consentStatus === 'essential_only'
-                  ? 'bg-[#2A1F3D] text-white'
-                  : 'border border-[#2A1F3D]/15 bg-white text-[#2A1F3D]'
-              }`}
-            >
-              {t.settings.essentialOnly}
-            </button>
-          )}
+          {/* "Essential Storage Only" button intentionally hidden from regular Web/PWA Settings; consent state and handlers remain intact. */}
 
           {device.isNativeAndroid && privacyOptionsRequired && (
             <button
