@@ -1,3 +1,4 @@
+
 import {describe, expect, it} from 'vitest';
 import {LEVELS} from '../data/levels';
 import {FAMILY_IDS, getFamilyLine, MONSTERS} from '../data/monsters';
@@ -94,7 +95,7 @@ describe('Progression & Reward Calculations', () => {
     expect(nextSave.unlockedMonsterIds).toContain('mochi_bloom');
     expect(nextSave.levels.level_1.completed).toBe(true);
     expect(isLevelUnlocked(nextSave, 'level_2')).toBe(true);
-    expect(isWorldUnlocked(nextSave, 'chocolate_valley')).toBe(false); // needs 4 stars
+    expect(isWorldUnlocked(nextSave, 'chocolate_valley')).toBe(false);
   });
 
   it('prevents duplicate daily reward claims and supports coin unlocks', () => {
@@ -307,7 +308,6 @@ describe('Advertising Safety & Callback Handling', () => {
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 3000)).shown).toBe(
       true,
     );
-    // Cooldown immediately blocks consecutive display
     service.recordLevelCompleted();
     service.recordLevelCompleted();
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 10_000)).shown).toBe(
@@ -372,7 +372,6 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(ADMOB_INTERSTITIAL_POLICY.minLevelsBetweenInterstitials).toBe(3);
     expect(ADMOB_PRODUCTION_IDS.interstitialAdUnitId).toBeUndefined();
 
-    // Setting only VITE_AD_TEST_MODE="false" still keeps test IDs safely active.
     const partial = resolveAdMobRuntimeConfig({VITE_AD_TEST_MODE: 'false'});
     expect(partial.isTesting).toBe(true);
     expect(partial.rewardedAdUnitId).toBe(ADMOB_TEST_IDS.rewardedAdUnitId);
@@ -464,7 +463,7 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(failRes.shown).toBe(false);
   });
 
-  it('blocks ads when user chooses essential_only even if UMP allows requests, and prevents concurrent calls', async () => {
+  it('uses UMP consent instead of legacy essential_only and prevents concurrent calls', async () => {
     const mock = createMockPlugin({
       showRewardVideoAd: async () => {
         await new Promise((r) => setTimeout(r, 30));
@@ -493,14 +492,11 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
       adapter,
     );
 
-    // Explicit opt-out blocks even when UMP canRequestAds is true.
+    // Legacy local consent must not override Google's current UMP decision on Android.
     service.setConsentStatus('essential_only');
-    const optedOut = await service.showRewarded('rewarded_continue');
-    expect(optedOut.rewarded).toBe(false);
-    expect(optedOut.reason).toBe('consent_required');
+    expect(service.canRequestAdsWithConsent()).toBe(true);
 
-    // When not opted out and UMP allows ads, concurrent duplicate taps are blocked by mutex.
-    service.setConsentStatus('unknown');
+    // UMP permits ads, but the shared mutex still prevents duplicate simultaneous requests.
     const [first, second] = await Promise.all([
       service.showRewarded('rewarded_continue'),
       service.showRewarded('rewarded_continue'),
@@ -557,7 +553,6 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(failRes.shown).toBe(false);
     expect(failRes.rewarded).toBe(false);
 
-    // Production mode refuses to request an interstitial when no real ID is configured.
     const liveMissingAdapter = new CapacitorAdMobAdapter({
       isNativeAndroidOverride: () => true,
       isTesting: false,
@@ -569,7 +564,7 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(missingRes.reason).toBe('missing_credentials');
   });
 
-  it('enforces 3-level interstitial cap, post-rewarded cooldown, consent, and shared mutex', async () => {
+  it('enforces 3-level interstitial cap, post-rewarded cooldown, UMP consent, and shared mutex', async () => {
     const adapter: AdProviderAdapter = {
       id: 'admob',
       isAvailable: () => true,
@@ -614,14 +609,12 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(blockedAfterReward.shown).toBe(false);
     expect(blockedAfterReward.reason).toBe('cooldown_active');
 
-    // Essential-only opt-out blocks interstitials cleanly.
+    // Legacy essential_only must not override UMP permission on Android.
     service.setConsentStatus('essential_only');
-    const optedOut = await service.showInterstitialAtTransition('interstitial_level_end', 200_000);
-    expect(optedOut.shown).toBe(false);
-    expect(optedOut.reason).toBe('consent_required');
+    expect(service.canRequestAdsWithConsent()).toBe(true);
 
-    // Once allowed and past post-rewarded cooldown, interstitial shows and blocks concurrent rewarded ads.
-    service.setConsentStatus('unknown');
+    // Once the post-rewarded cooldown expires, interstitial can show.
+    // A simultaneous rewarded request must be blocked by the shared mutex.
     const [interstitialRes, concurrentRewarded] = await Promise.all([
       service.showInterstitialAtTransition('interstitial_level_end', 200_000),
       service.showRewarded('rewarded_continue', 200_000),
