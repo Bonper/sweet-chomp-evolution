@@ -130,8 +130,6 @@ export interface Translations {
     installHint: string;
     privacyTitle: string;
     privacyBody: string;
-    privacyStateDisabled: string;
-    privacyStateConfigured: string;
     essentialOnly: string;
     languageLabel: string;
     resetTitle: string;
@@ -356,9 +354,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       installHint: 'Add EvoBites to your Home Screen for quick fullscreen play',
       privacyTitle: 'Privacy & Language',
       privacyBody:
-        'EvoBites saves game progress locally on your device without requiring an account, precise location, or personal contact data. We do not sell personal information. Advertising is currently',
-      privacyStateDisabled: 'disabled',
-      privacyStateConfigured: 'configured',
+        'EvoBites saves game progress locally on your device without requiring an account, precise location, or personal contact data. We do not sell personal information. Required ad consent is managed automatically where applicable.',
       essentialOnly: 'Essential Storage Only',
       languageLabel: 'Language',
       resetTitle: 'Reset Saved Progress',
@@ -582,9 +578,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       installHint: 'Thêm EvoBites vào Màn hình chính để chơi toàn màn hình mượt mà',
       privacyTitle: 'Quyền riêng tư & Ngôn ngữ',
       privacyBody:
-        'EvoBites lưu tiến trình trực tiếp trên thiết bị mà không cần tài khoản, vị trí hay thông tin cá nhân. Chúng tôi không bán dữ liệu cá nhân. Quảng cáo hiện đang',
-      privacyStateDisabled: 'tắt',
-      privacyStateConfigured: 'được cấu hình',
+        'EvoBites lưu tiến trình trực tiếp trên thiết bị mà không cần tài khoản, vị trí hay thông tin cá nhân. Chúng tôi không bán dữ liệu cá nhân. Quyền riêng tư quảng cáo sẽ được quản lý tự động khi cần thiết.',
       essentialOnly: 'Chỉ lưu trữ cần thiết',
       languageLabel: 'Ngôn ngữ',
       resetTitle: 'Đặt lại tiến trình',

@@ -4,6 +4,7 @@ import {FAMILY_IDS, getFamilyLine, MONSTERS} from '../data/monsters';
 import {WORLDS} from '../data/worlds';
 import {getTranslations} from '../i18n/translations';
 import {
+  ADMOB_INTERSTITIAL_POLICY,
   ADMOB_PRODUCTION_IDS,
   ADMOB_REWARD_CONFIG,
   ADMOB_TEST_IDS,
@@ -342,6 +343,8 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
       showPrivacyOptionsForm: handlers.showPrivacyOptionsForm ?? (async () => {}),
       prepareRewardVideoAd: handlers.prepareRewardVideoAd ?? (async () => ({})),
       showRewardVideoAd: handlers.showRewardVideoAd ?? (async () => ({type: 'Revive', amount: 1})),
+      prepareInterstitial: handlers.prepareInterstitial ?? (async () => ({})),
+      showInterstitial: handlers.showInterstitial ?? (async () => {}),
       addListener: async (eventName, cb) => {
         const list = listeners.get(eventName) ?? [];
         list.push(cb);
@@ -363,13 +366,17 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(def.adFormat).toBe('rewarded');
     expect(def.appId).toBe(ADMOB_TEST_IDS.appId);
     expect(def.rewardedAdUnitId).toBe(ADMOB_TEST_IDS.rewardedAdUnitId);
+    expect(def.interstitialAdUnitId).toBe(ADMOB_TEST_IDS.interstitialAdUnitId);
     expect(def.rewardItem).toBe(ADMOB_REWARD_CONFIG.item);
     expect(def.rewardAmount).toBe(ADMOB_REWARD_CONFIG.amount);
+    expect(ADMOB_INTERSTITIAL_POLICY.minLevelsBetweenInterstitials).toBe(3);
+    expect(ADMOB_PRODUCTION_IDS.interstitialAdUnitId).toBeUndefined();
 
     // Setting only VITE_AD_TEST_MODE="false" still keeps test IDs safely active.
     const partial = resolveAdMobRuntimeConfig({VITE_AD_TEST_MODE: 'false'});
     expect(partial.isTesting).toBe(true);
     expect(partial.rewardedAdUnitId).toBe(ADMOB_TEST_IDS.rewardedAdUnitId);
+    expect(partial.interstitialAdUnitId).toBe(ADMOB_TEST_IDS.interstitialAdUnitId);
 
     const prod = resolveAdMobRuntimeConfig({
       VITE_AD_TEST_MODE: 'false',
@@ -378,6 +385,7 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(prod.isTesting).toBe(false);
     expect(prod.appId).toBe(ADMOB_PRODUCTION_IDS.appId);
     expect(prod.rewardedAdUnitId).toBe(ADMOB_PRODUCTION_IDS.rewardedAdUnitId);
+    expect(prod.interstitialAdUnitId).toBeUndefined();
   });
 
   it('never initializes or invokes native AdMob outside native Android', async () => {
@@ -500,5 +508,126 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(first.rewarded).toBe(true);
     expect(second.rewarded).toBe(false);
     expect(second.reason).toBe('in_progress');
+  });
+
+  it('shows standard interstitials only on native Android, cleans up listeners, and fails safely', async () => {
+    let loaderCalled = false;
+    const webAdapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => false,
+      pluginLoader: async () => {
+        loaderCalled = true;
+        return createMockPlugin().plugin;
+      },
+    });
+    const webRes = await webAdapter.showInterstitial('interstitial_level_end', true);
+    expect(loaderCalled).toBe(false);
+    expect(webRes.shown).toBe(false);
+
+    const okMock = createMockPlugin({
+      showInterstitial: async () => {
+        okMock.emit('interstitialAdShowed');
+        okMock.emit('interstitialAdDismissed');
+      },
+    });
+    const okAdapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      interstitialAdUnitId: ADMOB_TEST_IDS.interstitialAdUnitId,
+      pluginLoader: async () => okMock.plugin,
+      interstitialLoadTimeoutMs: 500,
+    });
+    await okAdapter.initialize();
+    const okRes = await okAdapter.showInterstitial('interstitial_level_end', true);
+    expect(okRes.shown).toBe(true);
+    expect(okRes.rewarded).toBe(false);
+    expect(okMock.removedCount.value).toBe(4);
+
+    const failMock = createMockPlugin({
+      prepareInterstitial: async () => {
+        failMock.emit('interstitialAdFailedToLoad', {code: 3, message: 'No fill'});
+        throw new Error('No fill');
+      },
+    });
+    const failAdapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      interstitialAdUnitId: ADMOB_TEST_IDS.interstitialAdUnitId,
+      pluginLoader: async () => failMock.plugin,
+      interstitialLoadTimeoutMs: 500,
+    });
+    const failRes = await failAdapter.showInterstitial('interstitial_level_end', true);
+    expect(failRes.shown).toBe(false);
+    expect(failRes.rewarded).toBe(false);
+
+    // Production mode refuses to request an interstitial when no real ID is configured.
+    const liveMissingAdapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      isTesting: false,
+      interstitialAdUnitId: undefined,
+      pluginLoader: async () => okMock.plugin,
+    });
+    const missingRes = await liveMissingAdapter.showInterstitial('interstitial_level_end', false);
+    expect(missingRes.shown).toBe(false);
+    expect(missingRes.reason).toBe('missing_credentials');
+  });
+
+  it('enforces 3-level interstitial cap, post-rewarded cooldown, consent, and shared mutex', async () => {
+    const adapter: AdProviderAdapter = {
+      id: 'admob',
+      isAvailable: () => true,
+      getExternalConsentState: () => ({
+        checked: true,
+        canRequestAds: true,
+        privacyOptionsRequired: false,
+      }),
+      showBanner: async () => false,
+      hideBanner: async () => {},
+      showInterstitial: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return {shown: true, rewarded: false, message: 'Interstitial dismissed.'};
+      },
+      showRewarded: async () => ({shown: true, rewarded: true, message: 'ok'}),
+    };
+
+    const service = new AdService(
+      {
+        provider: 'admob',
+        testMode: true,
+        admobAppId: ADMOB_TEST_IDS.appId,
+        admobRewardedId: ADMOB_TEST_IDS.rewardedAdUnitId,
+        admobInterstitialId: ADMOB_TEST_IDS.interstitialAdUnitId,
+        interstitialCooldownMs: ADMOB_INTERSTITIAL_POLICY.cooldownMs,
+        minLevelsBetweenInterstitials: ADMOB_INTERSTITIAL_POLICY.minLevelsBetweenInterstitials,
+        postRewardedInterstitialCooldownMs: ADMOB_INTERSTITIAL_POLICY.postRewardedCooldownMs,
+      },
+      adapter,
+    );
+
+    // Never on launch / tutorial or after only 1-2 completed levels.
+    expect((await service.showInterstitialAtTransition('interstitial_level_end', 1_000)).shown).toBe(false);
+    service.recordLevelCompleted();
+    service.recordLevelCompleted();
+    expect((await service.showInterstitialAtTransition('interstitial_level_end', 2_000)).shown).toBe(false);
+
+    // Eligible on 3rd completed level, but blocked immediately after a rewarded ad.
+    service.recordLevelCompleted();
+    expect((await service.showRewarded('rewarded_continue', 5_000)).rewarded).toBe(true);
+    const blockedAfterReward = await service.showInterstitialAtTransition('interstitial_level_end', 10_000);
+    expect(blockedAfterReward.shown).toBe(false);
+    expect(blockedAfterReward.reason).toBe('cooldown_active');
+
+    // Essential-only opt-out blocks interstitials cleanly.
+    service.setConsentStatus('essential_only');
+    const optedOut = await service.showInterstitialAtTransition('interstitial_level_end', 200_000);
+    expect(optedOut.shown).toBe(false);
+    expect(optedOut.reason).toBe('consent_required');
+
+    // Once allowed and past post-rewarded cooldown, interstitial shows and blocks concurrent rewarded ads.
+    service.setConsentStatus('unknown');
+    const [interstitialRes, concurrentRewarded] = await Promise.all([
+      service.showInterstitialAtTransition('interstitial_level_end', 200_000),
+      service.showRewarded('rewarded_continue', 200_000),
+    ]);
+    expect(interstitialRes.shown).toBe(true);
+    expect(concurrentRewarded.rewarded).toBe(false);
+    expect(concurrentRewarded.reason).toBe('in_progress');
   });
 });

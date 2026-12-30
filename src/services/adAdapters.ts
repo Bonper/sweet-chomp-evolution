@@ -90,6 +90,13 @@ export interface AdMobPluginLike {
     immersiveMode?: boolean;
   }) => Promise<unknown>;
   showRewardVideoAd: (options?: {adId?: string}) => Promise<AdMobRewardEventLike | null>;
+  prepareInterstitial: (options: {
+    adId: string;
+    isTesting?: boolean;
+    npa?: boolean;
+    immersiveMode?: boolean;
+  }) => Promise<unknown>;
+  showInterstitial: (options?: {adId?: string}) => Promise<void>;
   addListener: (
     eventName: string,
     listenerFunc: (data?: unknown) => void,
@@ -98,8 +105,10 @@ export interface AdMobPluginLike {
 
 export interface AdMobAdapterOptions {
   rewardedAdUnitId?: string;
+  interstitialAdUnitId?: string;
   isTesting?: boolean;
   loadTimeoutMs?: number;
+  interstitialLoadTimeoutMs?: number;
   dismissFallbackMs?: number;
   /** Optional injection hooks for automated unit testing without native runtime. */
   pluginLoader?: () => Promise<AdMobPluginLike>;
@@ -116,7 +125,17 @@ const REWARD_EVENTS = {
   rewarded: 'onRewardedVideoAdReward',
 } as const;
 
+// Event names match @capacitor-community/admob v9 InterstitialAdPluginEvents enum values.
+const INTERSTITIAL_EVENTS = {
+  loaded: 'interstitialAdLoaded',
+  failedToLoad: 'interstitialAdFailedToLoad',
+  showed: 'interstitialAdShowed',
+  failedToShow: 'interstitialAdFailedToShow',
+  dismissed: 'interstitialAdDismissed',
+} as const;
+
 const DEFAULT_LOAD_TIMEOUT_MS = 15_000;
+const DEFAULT_INTERSTITIAL_LOAD_TIMEOUT_MS = 10_000;
 const DEFAULT_DISMISS_FALLBACK_MS = 1_500;
 
 export function isNativeAndroidRuntime(): boolean {
@@ -142,8 +161,10 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
   public readonly id = 'admob' as const;
 
   private readonly rewardedAdUnitId: string;
+  private readonly interstitialAdUnitId?: string;
   private readonly isTesting: boolean;
   private readonly loadTimeoutMs: number;
+  private readonly interstitialLoadTimeoutMs: number;
   private readonly dismissFallbackMs: number;
   private readonly pluginLoader: () => Promise<AdMobPluginLike>;
   private readonly checkNativeAndroid: () => boolean;
@@ -162,7 +183,12 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
   constructor(options: AdMobAdapterOptions = {}) {
     this.isTesting = options.isTesting ?? true;
     this.rewardedAdUnitId = options.rewardedAdUnitId || ADMOB_TEST_IDS.rewardedAdUnitId;
+    this.interstitialAdUnitId = this.isTesting
+      ? options.interstitialAdUnitId || ADMOB_TEST_IDS.interstitialAdUnitId
+      : options.interstitialAdUnitId;
     this.loadTimeoutMs = options.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
+    this.interstitialLoadTimeoutMs =
+      options.interstitialLoadTimeoutMs ?? DEFAULT_INTERSTITIAL_LOAD_TIMEOUT_MS;
     this.dismissFallbackMs = options.dismissFallbackMs ?? DEFAULT_DISMISS_FALLBACK_MS;
     this.pluginLoader = options.pluginLoader ?? defaultLoadAdMobPlugin;
     this.checkNativeAndroid = options.isNativeAndroidOverride ?? isNativeAndroidRuntime;
@@ -262,14 +288,158 @@ export class CapacitorAdMobAdapter implements AdProviderAdapter {
     // No-op while banners are unused.
   }
 
-  public async showInterstitial(_placement: AdPlacement, _testMode: boolean): Promise<AdShowResult> {
-    // Intentionally disabled: the configured AdMob unit is a standard Rewarded unit, not Interstitial.
-    return {
-      shown: false,
-      rewarded: false,
-      reason: 'disabled',
-      message: 'Interstitial ads are not configured for this build.',
-    };
+  public async showInterstitial(_placement: AdPlacement, testMode: boolean): Promise<AdShowResult> {
+    if (!this.checkNativeAndroid()) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'provider_unavailable',
+        message: 'Interstitial ads are only available in the EvoBites Android app.',
+      };
+    }
+
+    if (this.inFlight) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'in_progress',
+        message: 'Another ad is already displaying.',
+      };
+    }
+
+    const useTesting = this.isTesting || testMode;
+    const adId = useTesting
+      ? ADMOB_TEST_IDS.interstitialAdUnitId
+      : this.interstitialAdUnitId;
+    if (!adId) {
+      return {
+        shown: false,
+        rewarded: false,
+        reason: 'missing_credentials',
+        message: 'Interstitial ad unit is not configured.',
+      };
+    }
+
+    this.inFlight = true;
+    const handles: PluginListenerHandleLike[] = [];
+    let loadTimer: ReturnType<typeof setTimeout> | null = null;
+
+    try {
+      await this.initialize();
+      const plugin = this.plugin;
+      if (!this.initialized || !plugin) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'provider_unavailable',
+          message: 'Interstitial ad unavailable.',
+        };
+      }
+
+      if (!this.consentState.canRequestAds) {
+        return {
+          shown: false,
+          rewarded: false,
+          reason: 'consent_required',
+          message: 'Ad consent does not permit an ad request right now.',
+        };
+      }
+
+      let settled = false;
+      let adShown = false;
+
+      const resultPromise = new Promise<AdShowResult>((resolve) => {
+        const settle = (result: AdShowResult) => {
+          if (settled) return;
+          settled = true;
+          if (loadTimer) {
+            clearTimeout(loadTimer);
+            loadTimer = null;
+          }
+          resolve(result);
+        };
+
+        const register = async () => {
+          handles.push(
+            await plugin.addListener(INTERSTITIAL_EVENTS.showed, () => {
+              adShown = true;
+              if (loadTimer) {
+                clearTimeout(loadTimer);
+                loadTimer = null;
+              }
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(INTERSTITIAL_EVENTS.dismissed, () => {
+              settle({
+                shown: true,
+                rewarded: false,
+                message: 'Interstitial dismissed.',
+              });
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(INTERSTITIAL_EVENTS.failedToLoad, () => {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'provider_unavailable',
+                message: 'Interstitial ad unavailable.',
+              });
+            }),
+          );
+
+          handles.push(
+            await plugin.addListener(INTERSTITIAL_EVENTS.failedToShow, () => {
+              settle({
+                shown: false,
+                rewarded: false,
+                reason: 'failed',
+                message: 'Interstitial ad could not be shown.',
+              });
+            }),
+          );
+        };
+
+        loadTimer = setTimeout(() => {
+          settle({
+            shown: false,
+            rewarded: false,
+            reason: 'provider_unavailable',
+            message: 'Interstitial ad timed out.',
+          });
+        }, this.interstitialLoadTimeoutMs);
+
+        register()
+          .then(async () => {
+            if (settled) return;
+            await plugin.prepareInterstitial({
+              adId,
+              isTesting: useTesting,
+              npa: this.preferNonPersonalizedAds,
+              immersiveMode: true,
+            });
+            if (settled) return;
+            await plugin.showInterstitial({adId});
+          })
+          .catch(() => {
+            settle({
+              shown: adShown,
+              rewarded: false,
+              reason: 'failed',
+              message: 'Interstitial ad unavailable.',
+            });
+          });
+      });
+
+      return await resultPromise;
+    } finally {
+      if (loadTimer) clearTimeout(loadTimer);
+      await Promise.allSettled(handles.map((handle) => handle.remove()));
+      this.inFlight = false;
+    }
   }
 
   public async showRewarded(_placement: AdPlacement, testMode: boolean): Promise<AdShowResult> {

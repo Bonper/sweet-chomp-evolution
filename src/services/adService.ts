@@ -1,4 +1,4 @@
-import {resolveAdMobRuntimeConfig} from '../config/admobConfig';
+import {ADMOB_INTERSTITIAL_POLICY, resolveAdMobRuntimeConfig} from '../config/admobConfig';
 import type {ConsentStatus} from '../types/game';
 import type {DeviceInfo} from './deviceService';
 
@@ -15,6 +15,7 @@ export interface AdConfig {
   testMode: boolean;
   interstitialCooldownMs: number;
   minLevelsBetweenInterstitials: number;
+  postRewardedInterstitialCooldownMs?: number;
   webPublisherId?: string;
   admobAppId?: string;
   admobBannerId?: string;
@@ -59,8 +60,9 @@ const DEFAULT_AD_CONFIG: AdConfig = {
   // Monetization stays disabled until valid credentials are supplied or native Android AdMob initializes
   provider: 'disabled',
   testMode: true,
-  interstitialCooldownMs: 120_000,
-  minLevelsBetweenInterstitials: 2,
+  interstitialCooldownMs: ADMOB_INTERSTITIAL_POLICY.cooldownMs,
+  minLevelsBetweenInterstitials: ADMOB_INTERSTITIAL_POLICY.minLevelsBetweenInterstitials,
+  postRewardedInterstitialCooldownMs: ADMOB_INTERSTITIAL_POLICY.postRewardedCooldownMs,
   webPublisherId: undefined,
   admobAppId: undefined,
   admobBannerId: undefined,
@@ -85,9 +87,11 @@ function loadConfigFromEnv(): AdConfig {
     admobBannerId: testMode
       ? env.VITE_ADMOB_TEST_BANNER_ID || undefined
       : env.VITE_ADMOB_BANNER_ID || undefined,
-    admobInterstitialId: testMode
-      ? env.VITE_ADMOB_TEST_INTERSTITIAL_ID || undefined
-      : env.VITE_ADMOB_INTERSTITIAL_ID || undefined,
+    admobInterstitialId: provider === 'admob'
+      ? admob.interstitialAdUnitId
+      : testMode
+        ? env.VITE_ADMOB_TEST_INTERSTITIAL_ID || undefined
+        : env.VITE_ADMOB_INTERSTITIAL_ID || undefined,
     admobRewardedId: provider === 'admob'
       ? admob.rewardedAdUnitId
       : testMode
@@ -101,8 +105,10 @@ export class AdService {
   private adapter: AdProviderAdapter | null = null;
   private consentStatus: ConsentStatus = 'unknown';
   private lastInterstitialAt = 0;
+  private lastRewardedAt = 0;
   private levelsSinceInterstitial = 0;
   private rewardedInFlight = false;
+  private interstitialInFlight = false;
   private platformInitStarted = false;
 
   constructor(config: AdConfig = loadConfigFromEnv(), adapter: AdProviderAdapter | null = null) {
@@ -152,12 +158,14 @@ export class AdService {
       testMode: admob.isTesting,
       admobAppId: admob.appId,
       admobRewardedId: admob.rewardedAdUnitId,
+      admobInterstitialId: admob.interstitialAdUnitId,
     };
 
     try {
       const {CapacitorAdMobAdapter} = await import('./adAdapters');
       const adapter = new CapacitorAdMobAdapter({
         rewardedAdUnitId: admob.rewardedAdUnitId,
+        interstitialAdUnitId: admob.interstitialAdUnitId,
         isTesting: admob.isTesting,
       });
       this.adapter = adapter;
@@ -216,13 +224,10 @@ export class AdService {
 
   public getRewardedAvailabilityMessage(): string {
     if (this.config.provider === 'disabled' || !this.hasValidCredentials()) {
-      return 'Optional ad bonuses are currently unavailable.';
-    }
-    if (this.consentStatus === 'essential_only') {
-      return 'Optional ads are turned off by your privacy preference.';
+      return 'No ad is available right now. You can keep playing normally.';
     }
     if (!this.canRequestAdsWithConsent()) {
-      return 'Ad consent is required before optional ads can play.';
+      return 'Ads are currently unavailable due to your privacy settings.';
     }
     if (!this.adapter?.isAvailable()) {
       return 'No ad is ready right now. Please try again later.';
@@ -233,11 +238,22 @@ export class AdService {
   public canShowInterstitial(nowMs = Date.now()): {allowed: boolean; reason?: AdShowResult['reason']} {
     if (this.config.provider === 'disabled') return {allowed: false, reason: 'disabled'};
     if (!this.hasValidCredentials()) return {allowed: false, reason: 'missing_credentials'};
+    if (this.config.provider === 'admob' && !this.config.testMode && !this.config.admobInterstitialId) {
+      return {allowed: false, reason: 'missing_credentials'};
+    }
     if (!this.canRequestAdsWithConsent()) return {allowed: false, reason: 'consent_required'};
+    if (this.rewardedInFlight || this.interstitialInFlight) {
+      return {allowed: false, reason: 'in_progress'};
+    }
     if (this.levelsSinceInterstitial < this.config.minLevelsBetweenInterstitials) {
       return {allowed: false, reason: 'cooldown_active'};
     }
     if (this.lastInterstitialAt > 0 && nowMs - this.lastInterstitialAt < this.config.interstitialCooldownMs) {
+      return {allowed: false, reason: 'cooldown_active'};
+    }
+    const postRewardedCooldownMs =
+      this.config.postRewardedInterstitialCooldownMs ?? ADMOB_INTERSTITIAL_POLICY.postRewardedCooldownMs;
+    if (this.lastRewardedAt > 0 && nowMs - this.lastRewardedAt < postRewardedCooldownMs) {
       return {allowed: false, reason: 'cooldown_active'};
     }
     if (!this.adapter?.isAvailable()) return {allowed: false, reason: 'provider_unavailable'};
@@ -258,6 +274,7 @@ export class AdService {
       };
     }
 
+    this.interstitialInFlight = true;
     try {
       const res = await this.adapter.showInterstitial(placement, this.config.testMode);
       if (res.shown) {
@@ -272,17 +289,19 @@ export class AdService {
         reason: 'failed',
         message: 'Ad could not be displayed right now.',
       };
+    } finally {
+      this.interstitialInFlight = false;
     }
   }
 
-  public async showRewarded(placement: AdPlacement): Promise<AdShowResult> {
+  public async showRewarded(placement: AdPlacement, nowMs = Date.now()): Promise<AdShowResult> {
     // Strict rule: never simulate an ad view or grant unverified rewards
     if (this.config.provider === 'disabled') {
       return {
         shown: false,
         rewarded: false,
         reason: 'disabled',
-        message: 'Bonus ads are currently disabled until an ad provider is configured.',
+        message: 'No ad is available right now. You can keep playing normally.',
       };
     }
     if (!this.hasValidCredentials()) {
@@ -290,7 +309,7 @@ export class AdService {
         shown: false,
         rewarded: false,
         reason: 'missing_credentials',
-        message: 'Ad credentials are not configured yet.',
+        message: 'No ad is available right now. You can keep playing normally.',
       };
     }
     if (!this.canRequestAdsWithConsent()) {
@@ -298,10 +317,7 @@ export class AdService {
         shown: false,
         rewarded: false,
         reason: 'consent_required',
-        message:
-          this.consentStatus === 'essential_only'
-            ? 'Optional ads are turned off in Privacy Settings.'
-            : 'Please review Privacy Settings before viewing optional ads.',
+        message: 'Ads are currently unavailable due to your privacy settings.',
       };
     }
     if (!this.adapter || !this.adapter.isAvailable()) {
@@ -309,10 +325,10 @@ export class AdService {
         shown: false,
         rewarded: false,
         reason: 'provider_unavailable',
-        message: 'No ad is available right now.',
+        message: 'No ad is available right now. You can keep playing normally.',
       };
     }
-    if (this.rewardedInFlight) {
+    if (this.rewardedInFlight || this.interstitialInFlight) {
       return {
         shown: false,
         rewarded: false,
@@ -324,6 +340,9 @@ export class AdService {
     this.rewardedInFlight = true;
     try {
       const res = await this.adapter.showRewarded(placement, this.config.testMode);
+      if (res.shown) {
+        this.lastRewardedAt = nowMs;
+      }
       if (!res.rewarded) {
         return {
           shown: res.shown,

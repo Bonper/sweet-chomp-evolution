@@ -94,6 +94,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
   const [bonusClaimed, setBonusClaimed] = useState(false);
   const [reviveUsedThisRun, setReviveUsedThisRun] = useState(false);
   const reviveGrantedRef = useRef(false);
+  const transitionLockRef = useRef(false);
 
   const world = getWorldById(level.worldId);
 
@@ -108,6 +109,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
     setBonusClaimed(false);
     setReviveUsedThisRun(false);
     reviveGrantedRef.current = false;
+    transitionLockRef.current = false;
 
     const handle = createSweetChompGame(parent, {
       level,
@@ -152,16 +154,20 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
     setRunKey((k) => k + 1);
   };
 
-  const handleExit = async () => {
-    if (outcome?.result.won) {
-      await adService.showInterstitialAtTransition('interstitial_level_end');
-    }
+  const handleExit = () => {
     onExitToMenu();
   };
 
   const handleNext = async () => {
-    await adService.showInterstitialAtTransition('interstitial_level_end');
-    onNextLevel();
+    if (transitionLockRef.current || adLoading) return;
+    transitionLockRef.current = true;
+    setAdLoading(true);
+    try {
+      await adService.showInterstitialAtTransition('interstitial_level_end');
+    } finally {
+      setAdLoading(false);
+      onNextLevel();
+    }
   };
 
   const handleRewardedDouble = async () => {
@@ -510,8 +516,10 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                 <button
                   type="button"
                   onClick={handleNext}
-                  className="min-h-[48px] w-full rounded-2xl bg-[#FF4F7B] font-semibold text-white shadow-sm hover:bg-[#E03662]"
+                  disabled={adLoading}
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#FF4F7B] font-semibold text-white shadow-sm hover:bg-[#E03662] disabled:opacity-70"
                 >
+                  {adLoading && <Loader2 className="h-4 w-4 animate-spin" />}
                   {t.hud.nextLevel}
                 </button>
               ) : (

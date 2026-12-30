@@ -53,8 +53,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   }
 
-  const adConfig = adService.getConfig();
-
   const handleConsentChange = (status: ConsentStatus) => {
     onUpdateSettings({consentStatus: status});
     adService.setConsentStatus(status);
@@ -196,13 +194,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {t.settings.privacyTitle}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[#2A1F3D]/70">
-              {t.settings.privacyBody}{' '}
-              <strong>
-                {adConfig.provider === 'disabled'
-                  ? t.settings.privacyStateDisabled
-                  : t.settings.privacyStateConfigured}
-              </strong>
-              .
+              {t.settings.privacyBody}
             </p>
           </div>
         </div>
