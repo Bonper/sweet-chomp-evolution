@@ -1,4 +1,3 @@
-
 import {describe, expect, it} from 'vitest';
 import {LEVELS} from '../data/levels';
 import {FAMILY_IDS, getFamilyLine, MONSTERS} from '../data/monsters';
@@ -95,7 +94,7 @@ describe('Progression & Reward Calculations', () => {
     expect(nextSave.unlockedMonsterIds).toContain('mochi_bloom');
     expect(nextSave.levels.level_1.completed).toBe(true);
     expect(isLevelUnlocked(nextSave, 'level_2')).toBe(true);
-    expect(isWorldUnlocked(nextSave, 'chocolate_valley')).toBe(false);
+    expect(isWorldUnlocked(nextSave, 'chocolate_valley')).toBe(false); // needs 4 stars
   });
 
   it('prevents duplicate daily reward claims and supports coin unlocks', () => {
@@ -308,6 +307,7 @@ describe('Advertising Safety & Callback Handling', () => {
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 3000)).shown).toBe(
       true,
     );
+    // Cooldown immediately blocks consecutive display
     service.recordLevelCompleted();
     service.recordLevelCompleted();
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 10_000)).shown).toBe(
@@ -372,6 +372,7 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(ADMOB_INTERSTITIAL_POLICY.minLevelsBetweenInterstitials).toBe(3);
     expect(ADMOB_PRODUCTION_IDS.interstitialAdUnitId).toBeUndefined();
 
+    // Setting only VITE_AD_TEST_MODE="false" still keeps test IDs safely active.
     const partial = resolveAdMobRuntimeConfig({VITE_AD_TEST_MODE: 'false'});
     expect(partial.isTesting).toBe(true);
     expect(partial.rewardedAdUnitId).toBe(ADMOB_TEST_IDS.rewardedAdUnitId);
@@ -463,7 +464,7 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(failRes.shown).toBe(false);
   });
 
-  it('uses UMP consent instead of legacy essential_only and prevents concurrent calls', async () => {
+  it('treats UMP as the sole consent authority on native Android (legacy essential_only does not override), and prevents concurrent calls', async () => {
     const mock = createMockPlugin({
       showRewardVideoAd: async () => {
         await new Promise((r) => setTimeout(r, 30));
@@ -487,16 +488,13 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
         admobAppId: ADMOB_TEST_IDS.appId,
         admobRewardedId: ADMOB_TEST_IDS.rewardedAdUnitId,
         interstitialCooldownMs: 120_000,
-        minLevelsBetweenInterstitials: 2,
+        minLevelsBetweenInterstitials: 3,
       },
       adapter,
     );
 
-    // Legacy local consent must not override Google's current UMP decision on Android.
+    // Legacy saved app-local 'essential_only' must NOT override UMP on native Android.
     service.setConsentStatus('essential_only');
-    expect(service.canRequestAdsWithConsent()).toBe(true);
-
-    // UMP permits ads, but the shared mutex still prevents duplicate simultaneous requests.
     const [first, second] = await Promise.all([
       service.showRewarded('rewarded_continue'),
       service.showRewarded('rewarded_continue'),
@@ -504,6 +502,31 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(first.rewarded).toBe(true);
     expect(second.rewarded).toBe(false);
     expect(second.reason).toBe('in_progress');
+  });
+
+  it('keeps essential_only opt-out enforced on web/PWA without affecting Android UMP', async () => {
+    const webAdapter: AdProviderAdapter = {
+      id: 'web',
+      isAvailable: () => true,
+      showBanner: async () => false,
+      hideBanner: async () => {},
+      showInterstitial: async () => ({shown: true, rewarded: false, message: 'ok'}),
+      showRewarded: async () => ({shown: true, rewarded: true, message: 'ok'}),
+    };
+    const webService = new AdService(
+      {
+        provider: 'web',
+        testMode: true,
+        webPublisherId: 'pub-test-only',
+        interstitialCooldownMs: 120_000,
+        minLevelsBetweenInterstitials: 3,
+      },
+      webAdapter,
+    );
+    webService.setConsentStatus('essential_only');
+    const blocked = await webService.showRewarded('rewarded_bonus_box');
+    expect(blocked.rewarded).toBe(false);
+    expect(blocked.reason).toBe('consent_required');
   });
 
   it('shows standard interstitials only on native Android, cleans up listeners, and fails safely', async () => {
@@ -553,6 +576,7 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(failRes.shown).toBe(false);
     expect(failRes.rewarded).toBe(false);
 
+    // Production mode refuses to request an interstitial when no real ID is configured.
     const liveMissingAdapter = new CapacitorAdMobAdapter({
       isNativeAndroidOverride: () => true,
       isTesting: false,
@@ -564,14 +588,28 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(missingRes.reason).toBe('missing_credentials');
   });
 
-  it('enforces 3-level interstitial cap, post-rewarded cooldown, UMP consent, and shared mutex', async () => {
+  it('enforces 3-level interstitial cap, post-rewarded cooldown, consent, and shared mutex', async () => {
+    let ensureCalls = 0;
+    let umpCanRequest = false;
     const adapter: AdProviderAdapter = {
       id: 'admob',
       isAvailable: () => true,
+      ensureConsentReady: async () => {
+        ensureCalls += 1;
+        return {
+          checked: true,
+          canRequestAds: umpCanRequest,
+          privacyOptionsRequired: false,
+          verificationFailed: false,
+          status: umpCanRequest ? 'OBTAINED' : 'REQUIRED',
+        };
+      },
       getExternalConsentState: () => ({
         checked: true,
-        canRequestAds: true,
+        canRequestAds: umpCanRequest,
         privacyOptionsRequired: false,
+        verificationFailed: false,
+        status: umpCanRequest ? 'OBTAINED' : 'REQUIRED',
       }),
       showBanner: async () => false,
       hideBanner: async () => {},
@@ -596,25 +634,28 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
       adapter,
     );
 
-    // Never on launch / tutorial or after only 1-2 completed levels.
+    // Never on launch / tutorial or after only 1-2 completed levels, and no UMP calls triggered.
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 1_000)).shown).toBe(false);
     service.recordLevelCompleted();
     service.recordLevelCompleted();
     expect((await service.showInterstitialAtTransition('interstitial_level_end', 2_000)).shown).toBe(false);
+    expect(ensureCalls).toBe(0);
 
-    // Eligible on 3rd completed level, but blocked immediately after a rewarded ad.
+    // Eligible on 3rd completed level, blocked when UMP does not permit ads.
     service.recordLevelCompleted();
+    const deniedByUmp = await service.showInterstitialAtTransition('interstitial_level_end', 4_000);
+    expect(deniedByUmp.shown).toBe(false);
+    expect(deniedByUmp.reason).toBe('consent_required');
+
+    // Once UMP permits ads, rewarded works and triggers 60s post-rewarded cooldown on interstitials.
+    umpCanRequest = true;
+    service.setConsentStatus('essential_only');
     expect((await service.showRewarded('rewarded_continue', 5_000)).rewarded).toBe(true);
     const blockedAfterReward = await service.showInterstitialAtTransition('interstitial_level_end', 10_000);
     expect(blockedAfterReward.shown).toBe(false);
     expect(blockedAfterReward.reason).toBe('cooldown_active');
 
-    // Legacy essential_only must not override UMP permission on Android.
-    service.setConsentStatus('essential_only');
-    expect(service.canRequestAdsWithConsent()).toBe(true);
-
-    // Once the post-rewarded cooldown expires, interstitial can show.
-    // A simultaneous rewarded request must be blocked by the shared mutex.
+    // Past post-rewarded cooldown, interstitial shows and blocks concurrent rewarded ads.
     const [interstitialRes, concurrentRewarded] = await Promise.all([
       service.showInterstitialAtTransition('interstitial_level_end', 200_000),
       service.showRewarded('rewarded_continue', 200_000),
@@ -622,5 +663,221 @@ describe('Google AdMob Rewarded Integration (Android Capacitor)', () => {
     expect(interstitialRes.shown).toBe(true);
     expect(concurrentRewarded.rewarded).toBe(false);
     expect(concurrentRewarded.reason).toBe('in_progress');
+  });
+
+  it('awaits in-flight startup UMP init and deduplicates concurrent initialization/consent calls', async () => {
+    let initCalls = 0;
+    let consentInfoCalls = 0;
+    let showFormCalls = 0;
+
+    const mock = createMockPlugin({
+      initialize: async () => {
+        initCalls += 1;
+        await new Promise((r) => setTimeout(r, 25));
+      },
+      requestConsentInfo: async () => {
+        consentInfoCalls += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return {
+          status: 'OBTAINED',
+          isConsentFormAvailable: false,
+          canRequestAds: true,
+          privacyOptionsRequirementStatus: 'REQUIRED',
+        };
+      },
+      showConsentForm: async () => {
+        showFormCalls += 1;
+        return {status: 'OBTAINED', canRequestAds: true};
+      },
+      showRewardVideoAd: async () => {
+        mock.emit('onRewardedVideoAdShowed');
+        mock.emit('onRewardedVideoAdReward', {type: 'Revive', amount: 1});
+        mock.emit('onRewardedVideoAdDismissed');
+        return {type: 'Revive', amount: 1};
+      },
+    });
+
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => mock.plugin,
+      loadTimeoutMs: 500,
+    });
+    const service = new AdService(
+      {
+        provider: 'admob',
+        testMode: true,
+        admobAppId: ADMOB_TEST_IDS.appId,
+        admobRewardedId: ADMOB_TEST_IDS.rewardedAdUnitId,
+        interstitialCooldownMs: 120_000,
+        minLevelsBetweenInterstitials: 3,
+      },
+      adapter,
+    );
+
+    // Simulate startup initialization running in parallel with an early Revive tap.
+    const initPromise = adapter.initialize();
+    const consentPromise = adapter.ensureConsentReady();
+    const revivePromise = service.showRewarded('rewarded_continue');
+
+    const [, consent, revive] = await Promise.all([initPromise, consentPromise, revivePromise]);
+    expect(initCalls).toBe(1);
+    expect(consentInfoCalls).toBe(1);
+    expect(showFormCalls).toBe(0);
+    expect(consent.canRequestAds).toBe(true);
+    expect(consent.privacyOptionsRequired).toBe(true);
+    expect(revive.rewarded).toBe(true);
+  });
+
+  it('invokes loadAndShowConsentFormIfRequired even if isConsentFormAvailable is false/omitted and respects declined consent', async () => {
+    let formCalls = 0;
+    let formCanRequest = true;
+    let formStatus = 'OBTAINED';
+
+    const mock = createMockPlugin({
+      requestConsentInfo: async () => ({
+        status: 'REQUIRED',
+        isConsentFormAvailable: false,
+        canRequestAds: false,
+        privacyOptionsRequirementStatus: 'REQUIRED',
+      }),
+      showConsentForm: async () => {
+        formCalls += 1;
+        return {
+          status: formStatus,
+          canRequestAds: formCanRequest,
+        };
+      },
+    });
+
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => mock.plugin,
+      consentRetryCooldownMs: 0,
+    });
+
+    // Granted after form: preserves initial privacyOptionsRequirementStatus even when form response omits it.
+    const granted = await adapter.ensureConsentReady();
+    expect(formCalls).toBe(1);
+    expect(granted.canRequestAds).toBe(true);
+    expect(granted.privacyOptionsRequired).toBe(true);
+
+    // Declined after forced refresh (e.g. via Privacy Options): fails closed and blocks ad request.
+    formCanRequest = false;
+    formStatus = 'OBTAINED';
+    const declined = await adapter.ensureConsentReady({forceRefresh: true});
+    expect(formCalls).toBe(2);
+    expect(declined.canRequestAds).toBe(false);
+    expect(declined.verificationFailed).toBe(false);
+
+    const blocked = await adapter.showRewarded('rewarded_continue', true);
+    expect(blocked.shown).toBe(false);
+    expect(blocked.rewarded).toBe(false);
+    expect(blocked.reason).toBe('consent_required');
+  });
+
+  it('fails closed on transient UMP errors without permanently latching, throttles rapid retries, and recovers cleanly', async () => {
+    let initCalls = 0;
+    let attempt = 0;
+    let prepareCalls = 0;
+
+    const mock = createMockPlugin({
+      initialize: async () => {
+        initCalls += 1;
+      },
+      requestConsentInfo: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error('Trying to request consent info but the Activity is null');
+        }
+        return {
+          status: 'NOT_REQUIRED',
+          isConsentFormAvailable: false,
+          canRequestAds: true,
+          privacyOptionsRequirementStatus: 'NOT_REQUIRED',
+        };
+      },
+      prepareRewardVideoAd: async () => {
+        prepareCalls += 1;
+        return {};
+      },
+      showRewardVideoAd: async () => {
+        mock.emit('onRewardedVideoAdShowed');
+        mock.emit('onRewardedVideoAdReward', {type: 'Revive', amount: 1});
+        mock.emit('onRewardedVideoAdDismissed');
+        return {type: 'Revive', amount: 1};
+      },
+    });
+
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => mock.plugin,
+      consentRetryCooldownMs: 60,
+    });
+
+    // Startup transient failure: fails closed, never calls prepareRewardVideoAd.
+    await adapter.initialize();
+    const firstState = adapter.getExternalConsentState();
+    expect(firstState.checked).toBe(false);
+    expect(firstState.canRequestAds).toBe(false);
+    expect(firstState.verificationFailed).toBe(true);
+
+    // Immediate retry within cooldown does not hammer UMP and stays fail-closed.
+    const throttled = await adapter.showRewarded('rewarded_continue', true);
+    expect(attempt).toBe(1);
+    expect(prepareCalls).toBe(0);
+    expect(throttled.reason).toBe('consent_required');
+    expect(throttled.message).toContain('Unable to verify');
+
+    // After cooldown expires, retry succeeds WITHOUT re-initializing MobileAds SDK.
+    await new Promise((r) => setTimeout(r, 70));
+    const recovered = await adapter.showRewarded('rewarded_continue', true);
+    expect(initCalls).toBe(1);
+    expect(attempt).toBe(2);
+    expect(prepareCalls).toBe(1);
+    expect(recovered.rewarded).toBe(true);
+  });
+
+  it('keeps UMP consent retryable when form loading fails or status remains UNKNOWN without canRequestAds', async () => {
+    let requestCalls = 0;
+    let formShouldFail = true;
+
+    const mock = createMockPlugin({
+      requestConsentInfo: async () => {
+        requestCalls += 1;
+        return {
+          status: 'UNKNOWN',
+          isConsentFormAvailable: false,
+          canRequestAds: false,
+          privacyOptionsRequirementStatus: 'UNKNOWN',
+        };
+      },
+      showConsentForm: async () => {
+        if (formShouldFail) {
+          throw new Error('Network error loading consent form');
+        }
+        return {
+          status: 'NOT_REQUIRED',
+          canRequestAds: true,
+          privacyOptionsRequirementStatus: 'NOT_REQUIRED',
+        };
+      },
+    });
+
+    const adapter = new CapacitorAdMobAdapter({
+      isNativeAndroidOverride: () => true,
+      pluginLoader: async () => mock.plugin,
+      consentRetryCooldownMs: 0,
+    });
+
+    const failState = await adapter.ensureConsentReady();
+    expect(failState.canRequestAds).toBe(false);
+    expect(failState.verificationFailed).toBe(true);
+
+    formShouldFail = false;
+    const retryState = await adapter.ensureConsentReady();
+    expect(requestCalls).toBe(2);
+    expect(retryState.checked).toBe(true);
+    expect(retryState.canRequestAds).toBe(true);
+    expect(retryState.verificationFailed).toBe(false);
   });
 });

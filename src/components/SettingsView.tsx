@@ -1,10 +1,9 @@
-
 import React, {useState} from 'react';
 import {ShieldCheck, Trash2, Volume2, VolumeX} from 'lucide-react';
 import {getTranslations, type AppLanguage} from '../i18n/translations';
 import {adService} from '../services/adService';
 import {getCurrentDeviceInfo} from '../services/deviceService';
-import type {GameSettings} from '../types/game';
+import type {ConsentStatus, GameSettings} from '../types/game';
 import {InstallAppButton} from './InstallAppBanner';
 
 interface SettingsViewProps {
@@ -25,6 +24,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onResetProgress,
 }) => {
   const [confirmReset, setConfirmReset] = useState(false);
+  const [privacyOptionsRequired, setPrivacyOptionsRequired] = useState(() =>
+    adService.isPrivacyOptionsRequired(),
+  );
   const t = getTranslations(language);
   const device = getCurrentDeviceInfo();
   const showInstallRow = !device.isNativeAndroid && device.platform !== 'android';
@@ -45,18 +47,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               key={card.step}
               className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-[#2A1F3D]/8"
             >
-              <h2 className="font-display text-lg font-extrabold text-[#2A1F3D]">
-                {card.step}
-              </h2>
-              <p className="mt-2 text-sm leading-relaxed text-[#2A1F3D]/72">
-                {card.body}
-              </p>
+              <h2 className="font-display text-lg font-extrabold text-[#2A1F3D]">{card.step}</h2>
+              <p className="mt-2 text-sm leading-relaxed text-[#2A1F3D]/72">{card.body}</p>
             </div>
           ))}
         </div>
       </div>
     );
   }
+
+  const handleConsentChange = (status: ConsentStatus) => {
+    onUpdateSettings({consentStatus: status});
+    adService.setConsentStatus(status);
+  };
 
   return (
     <div className="mx-auto max-w-4xl space-y-6 px-4 pb-24 pt-4 sm:px-6">
@@ -199,7 +202,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {!device.isNativeAndroid && (
+            <button
+              type="button"
+              onClick={() => handleConsentChange('essential_only')}
+              className={`min-h-[44px] rounded-xl px-4 text-xs font-bold transition ${
+                settings.consentStatus === 'essential_only'
+                  ? 'bg-[#2A1F3D] text-white'
+                  : 'border border-[#2A1F3D]/15 bg-white text-[#2A1F3D]'
+              }`}
+            >
+              {t.settings.essentialOnly}
+            </button>
+          )}
+
+          {device.isNativeAndroid && privacyOptionsRequired && (
+            <button
+              type="button"
+              onClick={() => {
+                void adService.openPrivacyOptionsForm().then(() => {
+                  setPrivacyOptionsRequired(adService.isPrivacyOptionsRequired());
+                });
+              }}
+              className="min-h-[44px] rounded-xl border border-[#2A1F3D]/15 bg-white px-4 text-xs font-bold text-[#2A1F3D] transition hover:bg-[#FFF8F1]"
+            >
+              {t.settings.privacyOptions}
+            </button>
+          )}
+
           <div
             role="group"
             aria-label={t.settings.languageLabel}
@@ -221,18 +252,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             ))}
           </div>
-
-          {device.isNativeAndroid && adService.isPrivacyOptionsRequired() && (
-            <button
-              type="button"
-              onClick={() => {
-                void adService.openPrivacyOptionsForm();
-              }}
-              className="min-h-[36px] rounded-lg px-2 text-xs font-semibold text-[#2A1F3D]/60 underline underline-offset-2 transition hover:text-[#2A1F3D]"
-            >
-              {t.settings.privacyOptions}
-            </button>
-          )}
         </div>
       </section>
 
