@@ -66,6 +66,9 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Apply & Verify EvoBites Android Launcher Icons
+        run: node scripts/sync-android-icons.mjs android
+
       - name: Configure & Verify AdMob Android Manifest and Gradle
         run: node scripts/configure-android-admob.mjs android
 
