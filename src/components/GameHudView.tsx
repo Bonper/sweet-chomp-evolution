@@ -15,6 +15,7 @@ import {
 import {getMonsterById} from '../data/monsters';
 import {getWorldById} from '../data/worlds';
 import {createSweetChompGame, type ActiveGameHandle} from '../game/createGame';
+import {getTranslations, type AppLanguage} from '../i18n/translations';
 import {adService} from '../services/adService';
 import type {
   ControlMode,
@@ -32,6 +33,7 @@ interface GameHudViewProps {
   controlMode: ControlMode;
   reducedMotion: boolean;
   soundEnabled: boolean;
+  language?: AppLanguage;
   onToggleSound: () => void;
   onLevelComplete: (payload: LevelResultPayload) => FinalizedLevelOutcome;
   onAwardAdBonus: (coins: number, label: string) => void;
@@ -64,6 +66,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
   controlMode,
   reducedMotion,
   soundEnabled,
+  language = 'en',
   onToggleSound,
   onLevelComplete,
   onAwardAdBonus,
@@ -71,6 +74,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
   onNextLevel,
   hasNextLevel,
 }) => {
+  const t = getTranslations(language);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const gameRef = useRef<ActiveGameHandle | null>(null);
 
@@ -194,7 +198,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
               {hud.score.toLocaleString()}
             </span>
             <span className="text-[11px] font-semibold text-[#2A1F3D]/60 tabular-nums">
-              Goal {hud.targetScore.toLocaleString()}
+              {t.hud.goal} {hud.targetScore.toLocaleString()}
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-[#2A1F3D]/10">
@@ -205,7 +209,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#2A1F3D]/70">
             <span className="truncate">
-              Stage {hud.stage} · {hud.monsterName || monster.name}
+              {t.hud.stage} {hud.stage} · {hud.monsterName || monster.name}
             </span>
             <span className="shrink-0 tabular-nums">
               {Math.round(hud.stageProgress * 100)}%
@@ -264,19 +268,19 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
         <div className="pb-safe pointer-events-none absolute bottom-3 left-3 z-20 flex items-center gap-2 sm:bottom-5 sm:left-5">
           {hud.combo >= 3 && (
             <div className="rounded-xl bg-[#FF4F7B] px-3 py-1.5 font-display text-sm font-extrabold text-white shadow-md tabular-nums">
-              {hud.combo}x Combo
+              {hud.combo}x {t.hud.combo}
             </div>
           )}
           {hud.activePowerUp && (
             <div className="inline-flex items-center gap-1.5 rounded-xl bg-[#2A1F3D] px-3 py-1.5 text-xs font-bold text-white shadow-md tabular-nums">
               <Zap className="h-3.5 w-3.5 text-[#FFB703]" />
               {hud.activePowerUp === 'magnet'
-                ? 'Magnet'
+                ? t.hud.magnet
                 : hud.activePowerUp === 'speed'
-                  ? 'Speed'
+                  ? t.hud.speed
                   : hud.activePowerUp === 'shield'
-                    ? 'Shield'
-                    : '2x Score'}{' '}
+                    ? t.hud.shield
+                    : t.hud.doubleScore}{' '}
               · {hud.powerUpTimeLeft}s
             </div>
           )}
@@ -289,7 +293,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
           <div className="animate-pop-in flex items-center gap-3 rounded-2xl bg-white px-4 py-2.5 shadow-xl ring-2 ring-[#FFB703]">
             <MonsterPreview monster={evoToast} size={46} />
             <div>
-              <p className="text-[11px] font-bold text-[#10B981]">Evolution Unlocked</p>
+              <p className="text-[11px] font-bold text-[#10B981]">{t.hud.evolutionUnlocked}</p>
               <p className="font-display text-base font-extrabold text-[#2A1F3D]">{evoToast.name}</p>
             </div>
           </div>
@@ -306,10 +310,10 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
         >
           <div className="animate-pop-in w-full max-w-xs rounded-3xl bg-white p-6 text-center shadow-2xl">
             <h2 id="pause-title" className="font-display text-2xl font-extrabold text-[#2A1F3D]">
-              Paused
+              {t.hud.paused}
             </h2>
             <p className="mt-1 text-xs font-medium text-[#2A1F3D]/60">
-              Level {level.levelNumber} · {level.title}
+              {t.worlds.level} {level.levelNumber} · {level.title}
             </p>
             <div className="mt-5 space-y-2.5">
               <button
@@ -318,7 +322,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                 className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#FF4F7B] font-semibold text-white hover:bg-[#E03662]"
               >
                 <Play className="h-4 w-4" />
-                Resume
+                {t.hud.resume}
               </button>
               <button
                 type="button"
@@ -326,7 +330,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                 className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl bg-[#2A1F3D]/8 font-semibold text-[#2A1F3D] hover:bg-[#2A1F3D]/14"
               >
                 <RotateCcw className="h-4 w-4" />
-                Restart Level
+                {t.hud.restartLevel}
               </button>
               <button
                 type="button"
@@ -334,7 +338,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                 className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl bg-[#2A1F3D]/8 font-semibold text-[#2A1F3D] hover:bg-[#2A1F3D]/14"
               >
                 {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-                Sound: {soundEnabled ? 'On' : 'Off'}
+                {t.hud.sound}: {soundEnabled ? t.settings.on : t.settings.off}
               </button>
               <button
                 type="button"
@@ -342,7 +346,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                 className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl text-sm font-semibold text-[#2A1F3D]/70 hover:bg-[#2A1F3D]/5 hover:text-[#2A1F3D]"
               >
                 <ArrowLeft className="h-4 w-4" />
-                Back to Worlds
+                {t.hud.backToWorlds}
               </button>
             </div>
           </div>
@@ -367,10 +371,14 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
             </div>
 
             <h2 id="result-title" className="font-display mt-3 text-2xl font-extrabold text-[#2A1F3D]">
-              {outcome.result.won ? 'Level Cleared!' : outcome.result.reason === 'time_up' ? 'Time Up' : 'Out of Lives'}
+              {outcome.result.won
+                ? t.hud.levelCleared
+                : outcome.result.reason === 'time_up'
+                  ? t.hud.timeUp
+                  : t.hud.outOfLives}
             </h2>
             <p className="mt-0.5 text-xs font-medium text-[#2A1F3D]/60">
-              Level {level.levelNumber} · {level.title}
+              {t.worlds.level} {level.levelNumber} · {level.title}
             </p>
 
             {/* Star rating */}
@@ -390,19 +398,19 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
             {/* Clean unboxed stat breakdown */}
             <div className="mt-5 grid grid-cols-3 gap-2 border-y border-[#2A1F3D]/10 py-3.5 text-center">
               <div>
-                <p className="text-[11px] font-semibold text-[#2A1F3D]/55">Score</p>
+                <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.hud.score}</p>
                 <p className="font-display text-lg font-extrabold text-[#2A1F3D] tabular-nums">
                   {outcome.result.score.toLocaleString()}
                 </p>
               </div>
               <div>
-                <p className="text-[11px] font-semibold text-[#2A1F3D]/55">Coins</p>
+                <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.hud.coins}</p>
                 <p className="font-display text-lg font-extrabold text-[#D97706] tabular-nums">
                   +{outcome.totalCoinsAwarded}
                 </p>
               </div>
               <div>
-                <p className="text-[11px] font-semibold text-[#2A1F3D]/55">XP</p>
+                <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.hud.xp}</p>
                 <p className="font-display text-lg font-extrabold text-[#10B981] tabular-nums">
                   +{outcome.xpAwarded}
                 </p>
@@ -410,7 +418,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
             </div>
 
             {outcome.isNewBest && (
-              <p className="mt-2.5 text-xs font-bold text-[#FF4F7B]">New Personal Best!</p>
+              <p className="mt-2.5 text-xs font-bold text-[#FF4F7B]">{t.hud.newBest}</p>
             )}
 
             {outcome.newlyDiscoveredMonsters.length > 0 && (
@@ -420,7 +428,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                   size={44}
                 />
                 <div>
-                  <p className="text-[11px] font-bold text-[#10B981]">New Evolution Discovered</p>
+                  <p className="text-[11px] font-bold text-[#10B981]">{t.hud.newEvolution}</p>
                   <p className="text-sm font-bold text-[#2A1F3D]">
                     {getMonsterById(outcome.newlyDiscoveredMonsters[0]).name}
                   </p>
@@ -438,8 +446,8 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                   className="min-h-[44px] w-full rounded-xl border border-[#FFB703]/60 bg-[#FFFBEB] px-3 py-2 text-xs font-bold text-[#92400E] transition hover:bg-[#FEF3C7] disabled:opacity-50"
                 >
                   {bonusClaimed
-                    ? 'Double Coins Bonus Applied'
-                    : `Optional Bonus: Double Coins (+${outcome.totalCoinsAwarded})`}
+                    ? t.hud.doubleBonusApplied
+                    : `${t.hud.optionalDouble} (+${outcome.totalCoinsAwarded})`}
                 </button>
               ) : (
                 <button
@@ -447,7 +455,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                   onClick={handleRewardedContinue}
                   className="min-h-[44px] w-full rounded-xl border border-[#38BDF8]/50 bg-[#F0F9FF] px-3 py-2 text-xs font-bold text-[#0369A1] transition hover:bg-[#E0F2FE]"
                 >
-                  Optional Ad: Continue With Extra Lives
+                  {t.hud.optionalContinue}
                 </button>
               )}
               {adMessage && (
@@ -462,7 +470,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                   onClick={handleNext}
                   className="min-h-[48px] w-full rounded-2xl bg-[#FF4F7B] font-semibold text-white shadow-sm hover:bg-[#E03662]"
                 >
-                  Next Level
+                  {t.hud.nextLevel}
                 </button>
               ) : (
                 <button
@@ -470,7 +478,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                   onClick={handleRestart}
                   className="min-h-[48px] w-full rounded-2xl bg-[#FF4F7B] font-semibold text-white shadow-sm hover:bg-[#E03662]"
                 >
-                  {outcome.result.won ? 'Play Again' : 'Try Again'}
+                  {outcome.result.won ? t.hud.playAgain : t.hud.tryAgain}
                 </button>
               )}
 
@@ -479,7 +487,7 @@ export const GameHudView: React.FC<GameHudViewProps> = ({
                 onClick={handleExit}
                 className="min-h-[44px] w-full rounded-2xl bg-[#2A1F3D]/8 font-semibold text-[#2A1F3D] hover:bg-[#2A1F3D]/14"
               >
-                Worlds Menu
+                {t.hud.worldsMenu}
               </button>
             </div>
           </div>

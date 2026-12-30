@@ -188,6 +188,7 @@ export interface GameSettings {
   controlMode: ControlMode;
   reducedMotion: boolean;
   consentStatus: ConsentStatus;
+  language?: 'en' | 'vn';
 }
 
 export interface PlayerStats {

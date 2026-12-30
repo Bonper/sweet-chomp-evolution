@@ -1,6 +1,6 @@
 import type {WorldDefinition, WorldId} from '../types/game';
 
-export const HERO_BANNER_IMAGE = '/src/assets/images/hero_sweet_chomp_1798545951005.jpg';
+export const HERO_BANNER_IMAGE = '/src/assets/images/evobites_hero_banner_1798587801709.jpg';
 
 export const WORLDS: WorldDefinition[] = [
   {

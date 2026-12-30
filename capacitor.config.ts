@@ -14,7 +14,7 @@ interface CapacitorConfigLike {
 
 const config: CapacitorConfigLike = {
   appId: 'com.sweetchomp.evolution',
-  appName: 'Sweet Chomp Evolution',
+  appName: 'EvoBites',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

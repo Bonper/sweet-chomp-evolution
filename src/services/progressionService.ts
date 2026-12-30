@@ -113,6 +113,7 @@ export function createDefaultSave(todayKey = getTodayKey()): PlayerSave {
       controlMode: 'drag',
       reducedMotion: false,
       consentStatus: 'unknown',
+      language: 'en',
     },
   };
 }

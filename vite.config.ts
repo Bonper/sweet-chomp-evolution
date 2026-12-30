@@ -12,13 +12,21 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
+        includeAssets: [
+          'favicon.png',
+          'favicon-32x32.png',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+          'assets/evobites-logo.png',
+        ],
         manifest: {
           id: '/',
-          name: 'Sweet Chomp Evolution',
-          short_name: 'Sweet Chomp',
-          description: 'Eat. Grow. Evolve. Casual confectionary monster arcade game.',
-          theme_color: '#FF4F7B',
+          name: 'EvoBites',
+          short_name: 'EvoBites',
+          description: 'Eat. Grow. Evolve. Cute monster evolution arcade game.',
+          theme_color: '#FF6B9A',
           background_color: '#FFF8F1',
           display: 'standalone',
           orientation: 'any',
@@ -47,6 +55,9 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2}'],
+          globIgnores: ['downloads/**', '**/*.apk'],
+          navigateFallbackDenylist: [/^\/downloads\//, /\.apk$/i],
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 15 * 1024 * 1024,
           runtimeCaching: [
             {

@@ -2,6 +2,7 @@ import {describe, expect, it} from 'vitest';
 import {LEVELS} from '../data/levels';
 import {FAMILY_IDS, getFamilyLine, MONSTERS} from '../data/monsters';
 import {WORLDS} from '../data/worlds';
+import {getTranslations} from '../i18n/translations';
 import {AdService, type AdProviderAdapter} from '../services/adService';
 import {detectDeviceFromEnv} from '../services/deviceService';
 import {
@@ -129,15 +130,26 @@ describe('Progression & Reward Calculations', () => {
 });
 
 describe('Device Detection & Platform Rules', () => {
-  it('never offers Android APK download on iPhone or iPad', () => {
+  it('routes iPhone and iPad Safari & PWA to full game and never offers Android APK download', () => {
     const iphone = detectDeviceFromEnv(
       'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1',
       5,
       false,
     );
     expect(iphone.platform).toBe('ios');
+    expect(iphone.experience).toBe('game');
     expect(iphone.canOfferAndroidApk).toBe(false);
     expect(iphone.showIosHomeScreenGuide).toBe(true);
+
+    const iphonePwa = detectDeviceFromEnv(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1',
+      5,
+      true,
+    );
+    expect(iphonePwa.experience).toBe('game');
+    expect(iphonePwa.isStandalonePWA).toBe(true);
+    expect(iphonePwa.canOfferAndroidApk).toBe(false);
+    expect(iphonePwa.showIosHomeScreenGuide).toBe(false);
 
     const ipad = detectDeviceFromEnv(
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
@@ -145,18 +157,67 @@ describe('Device Detection & Platform Rules', () => {
       false,
     );
     expect(ipad.platform).toBe('ipados');
+    expect(ipad.experience).toBe('game');
     expect(ipad.canOfferAndroidApk).toBe(false);
   });
 
-  it('offers Android APK panel only on Android browsers', () => {
-    const android = detectDeviceFromEnv(
+  it('routes Android browser and Android PWA to the minimal APK download landing page', () => {
+    const androidBrowser = detectDeviceFromEnv(
       'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/128.0 Mobile Safari/537.36',
       5,
       false,
     );
-    expect(android.platform).toBe('android');
-    expect(android.canOfferAndroidApk).toBe(true);
-    expect(android.showIosHomeScreenGuide).toBe(false);
+    expect(androidBrowser.platform).toBe('android');
+    expect(androidBrowser.isNativeAndroid).toBe(false);
+    expect(androidBrowser.experience).toBe('android_download');
+    expect(androidBrowser.canOfferAndroidApk).toBe(true);
+    expect(androidBrowser.showIosHomeScreenGuide).toBe(false);
+
+    const androidPwa = detectDeviceFromEnv(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/128.0 Mobile Safari/537.36',
+      5,
+      true,
+    );
+    expect(androidPwa.experience).toBe('android_download');
+    expect(androidPwa.isNativeAndroid).toBe(false);
+  });
+
+  it('routes installed native Android Capacitor APK directly to the full game without APK/PWA UI', () => {
+    const nativeAndroid = detectDeviceFromEnv(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 Chrome/128.0 Mobile Safari/537.36',
+      5,
+      false,
+      {isNativePlatform: () => true, getPlatform: () => 'android'},
+    );
+    expect(nativeAndroid.platform).toBe('android');
+    expect(nativeAndroid.isNativeApp).toBe(true);
+    expect(nativeAndroid.isNativeAndroid).toBe(true);
+    expect(nativeAndroid.experience).toBe('game');
+    expect(nativeAndroid.canOfferAndroidApk).toBe(false);
+    expect(nativeAndroid.showIosHomeScreenGuide).toBe(false);
+  });
+
+  it('routes desktop browsers directly to the full game', () => {
+    const desktop = detectDeviceFromEnv(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/128.0 Safari/537.36',
+      0,
+      false,
+    );
+    expect(desktop.platform).toBe('desktop');
+    expect(desktop.experience).toBe('game');
+  });
+});
+
+describe('Localization (EN / VN)', () => {
+  it('provides EvoBites branding and non-empty core labels for both English and Vietnamese', () => {
+    const en = getTranslations('en');
+    const vn = getTranslations('vn');
+    expect(en.appName).toBe('EvoBites');
+    expect(vn.appName).toBe('EvoBites');
+    expect(en.home.playNow.length).toBeGreaterThan(0);
+    expect(vn.home.playNow.length).toBeGreaterThan(0);
+    expect(en.androidLanding.downloadButton).toBe('Download APK');
+    expect(vn.androidLanding.downloadButton.length).toBeGreaterThan(0);
   });
 });
 

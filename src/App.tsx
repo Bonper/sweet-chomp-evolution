@@ -11,6 +11,7 @@ import {
   Star,
   Target,
 } from 'lucide-react';
+import {AndroidDownloadLanding} from './components/AndroidDownloadLanding';
 import {GameHudView} from './components/GameHudView';
 import {CollectionView} from './components/CollectionView';
 import {EvolutionView} from './components/EvolutionView';
@@ -21,8 +22,10 @@ import {SettingsView} from './components/SettingsView';
 import {WorldsView} from './components/WorldsView';
 import {getLevelById, LEVELS} from './data/levels';
 import {HERO_BANNER_IMAGE} from './data/worlds';
+import {getTranslations, type AppLanguage} from './i18n/translations';
 import {adService} from './services/adService';
 import {audioService} from './services/audioService';
+import {getCurrentDeviceInfo} from './services/deviceService';
 import {clearPlayerSave, loadPlayerSave, persistPlayerSave} from './services/persistence';
 import {
   awardBonusCoinsFromVerifiedAd,
@@ -49,11 +52,21 @@ import type {
 } from './types/game';
 
 export default function App() {
+  const [device] = useState(() => getCurrentDeviceInfo());
   const [save, setSave] = useState<PlayerSave>(() => createDefaultSave());
   const [isLoaded, setIsLoaded] = useState(false);
   const [screen, setScreen] = useState<AppScreen>('HOME');
   const [activeLevel, setActiveLevel] = useState<LevelDefinition>(LEVELS[0]);
   const [toast, setToast] = useState<string | null>(null);
+
+  const language: AppLanguage = save.settings.language === 'vn' ? 'vn' : 'en';
+  const t = getTranslations(language);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = language === 'vn' ? 'vi' : 'en';
+    }
+  }, [language]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -123,7 +136,7 @@ export default function App() {
     if (!save.unlockedMonsterIds.includes(monsterId)) return;
     audioService.playClick();
     commitSave({...save, activeMonsterId: monsterId});
-    showToast('Partner updated!');
+    showToast(t.toasts.partnerUpdated);
   };
 
   const handleUnlockMonster = (monsterId: string) => {
@@ -131,7 +144,7 @@ export default function App() {
     if (res.success) {
       commitSave(res.nextSave);
       audioService.playReward();
-      showToast('New monster unlocked!');
+      showToast(t.toasts.monsterUnlocked);
     } else if (res.reason) {
       showToast(res.reason);
     }
@@ -142,7 +155,7 @@ export default function App() {
     if (res.claimed) {
       commitSave(res.nextSave);
       audioService.playReward();
-      showToast(`Day ${res.day} claimed: +${res.coins} coins`);
+      showToast(`${t.toasts.dayClaimed} (${t.rewards.day} ${res.day}): +${res.coins} ${t.rewards.coins}`);
     }
   };
 
@@ -151,7 +164,7 @@ export default function App() {
     if (res.claimed) {
       commitSave(res.nextSave);
       audioService.playReward();
-      showToast('Mission reward claimed!');
+      showToast(t.toasts.missionClaimed);
     }
   };
 
@@ -160,7 +173,7 @@ export default function App() {
     if (res.claimed) {
       commitSave(res.nextSave);
       audioService.playReward();
-      showToast('Achievement reward claimed!');
+      showToast(t.toasts.achievementClaimed);
     }
   };
 
@@ -170,18 +183,29 @@ export default function App() {
     commitSave({...save, settings: nextSettings});
   };
 
+  const handleChangeLanguage = (nextLang: AppLanguage) => {
+    audioService.playClick();
+    handleUpdateSettings({language: nextLang});
+  };
+
   const handleResetProgress = async () => {
     const fresh = await clearPlayerSave();
     setSave(fresh);
     audioService.applySettings(fresh.settings);
     adService.setConsentStatus(fresh.settings.consentStatus);
-    showToast('Local progress reset.');
+    showToast(t.toasts.resetDone);
   };
 
   const activeMonster = getActiveMonster(save);
   const playerLevelInfo = getPlayerLevelFromXp(save.xp);
   const totalStars = getTotalStars(save);
   const dailyReady = canClaimDailyReward(save);
+
+  // Android browsers & Android PWAs strictly show only the minimal EvoBites APK download landing page.
+  // Installed native Android Capacitor APKs, iPhone/iPad Safari & PWAs, and Desktop run the full game.
+  if (device.experience === 'android_download') {
+    return <AndroidDownloadLanding language={language} />;
+  }
 
   // Fullscreen gameplay mode hides outer navigation completely
   if (screen === 'PLAYING') {
@@ -197,6 +221,7 @@ export default function App() {
           controlMode={save.settings.controlMode}
           reducedMotion={save.settings.reducedMotion}
           soundEnabled={save.settings.soundEnabled}
+          language={language}
           onToggleSound={() => handleUpdateSettings({soundEnabled: !save.settings.soundEnabled})}
           onLevelComplete={handleLevelComplete}
           onAwardAdBonus={handleAwardAdBonus}
@@ -210,37 +235,43 @@ export default function App() {
           }}
           hasNextLevel={hasNextLevel}
         />
-        <OfflineIndicator />
+        <OfflineIndicator language={language} />
       </>
     );
   }
 
   return (
-    <div className="min-h-[100dvh] bg-[#FFF8F1] text-[#2A1F3D]">
+    <div className="min-h-[100dvh] overflow-x-hidden bg-[#FFF8F1] text-[#2A1F3D]">
       {/* Clean 3-Zone Top Bar */}
       <header className="pt-safe sticky top-0 z-30 border-b border-[#2A1F3D]/8 bg-[#FFF8F1]/92 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-6 px-4 sm:px-6">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:gap-6 sm:px-6">
           <button
             type="button"
             onClick={() => navigate('HOME')}
-            className="font-display whitespace-nowrap shrink-0 text-lg font-extrabold tracking-tight text-[#2A1F3D]"
+            className="inline-flex shrink-0 items-center gap-2.5 whitespace-nowrap font-display text-lg font-extrabold tracking-tight text-[#2A1F3D]"
           >
-            Sweet Chomp Evolution
+            <img
+              src="/pwa-192x192.png"
+              alt="EvoBites mascot"
+              referrerPolicy="no-referrer"
+              className="h-9 w-9 rounded-xl object-cover shadow-xs"
+            />
+            <span>{t.appName}</span>
           </button>
 
           <nav className="hidden items-center gap-6 text-sm font-semibold text-[#2A1F3D]/70 md:flex">
             {[
-              {id: 'WORLDS', label: 'Worlds'},
-              {id: 'COLLECTION', label: 'Collection'},
-              {id: 'EVOLUTION', label: 'Evolution'},
-              {id: 'REWARDS', label: 'Rewards'},
-              {id: 'SETTINGS', label: 'Settings'},
+              {id: 'WORLDS', label: t.nav.worlds},
+              {id: 'COLLECTION', label: t.nav.collection},
+              {id: 'EVOLUTION', label: t.nav.evolution},
+              {id: 'REWARDS', label: t.nav.rewards},
+              {id: 'SETTINGS', label: t.nav.settings},
             ].map((item) => (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => navigate(item.id as AppScreen)}
-                className={`whitespace-nowrap shrink-0 transition hover:text-[#2A1F3D] ${
+                className={`shrink-0 whitespace-nowrap transition hover:text-[#2A1F3D] ${
                   screen === item.id ? 'text-[#FF4F7B]' : ''
                 }`}
               >
@@ -257,10 +288,10 @@ export default function App() {
             <button
               type="button"
               onClick={handleQuickPlay}
-              className="hidden min-h-[40px] whitespace-nowrap shrink-0 items-center gap-1.5 rounded-xl bg-[#FF4F7B] px-4 text-xs font-bold text-white transition hover:bg-[#E03662] sm:inline-flex"
+              className="hidden min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#FF4F7B] px-4 text-xs font-bold text-white transition hover:bg-[#E03662] sm:inline-flex"
             >
               <Play className="h-3.5 w-3.5" />
-              Play
+              {t.nav.play}
             </button>
           </div>
         </div>
@@ -268,8 +299,14 @@ export default function App() {
 
       <main className="min-h-[calc(100dvh-4rem)]">
         {!isLoaded ? (
-          <div className="flex h-64 items-center justify-center text-sm font-semibold text-[#2A1F3D]/60">
-            Loading Sweet Chomp Evolution...
+          <div className="flex h-80 flex-col items-center justify-center gap-3 text-sm font-semibold text-[#2A1F3D]/65">
+            <img
+              src="/assets/evobites-logo.png"
+              alt="EvoBites"
+              referrerPolicy="no-referrer"
+              className="h-40 w-40 animate-float-gentle object-contain"
+            />
+            <span>{t.loading}</span>
           </div>
         ) : screen === 'HOME' ? (
           <div className="mx-auto max-w-6xl space-y-8 px-4 pb-28 pt-5 sm:px-6 sm:pt-8">
@@ -277,19 +314,15 @@ export default function App() {
             <section className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-12">
               <div className="flex flex-col justify-center space-y-5 lg:col-span-6">
                 <div>
-                  <p className="text-xs font-bold text-[#FF4F7B]">
-                    Eat. Grow. Evolve. · Free offline-ready arcade
-                  </p>
+                  <p className="text-xs font-bold text-[#FF4F7B]">{t.home.kicker}</p>
                   <h1
                     className="font-display mt-2 text-4xl leading-[1.06] font-extrabold tracking-tight text-[#2A1F3D] sm:text-5xl"
                     style={{textWrap: 'balance'}}
                   >
-                    Chomp treats and evolve cute monsters
+                    {t.home.headline}
                   </h1>
                   <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#2A1F3D]/72 sm:text-base">
-                    Guide your monster through 5 sunlit confectionary worlds and 20 handcrafted
-                    levels. Outgrow rival chompers, unlock 18 original designs, and save every star
-                    right on your device.
+                    {t.home.subtitle}
                   </p>
                 </div>
 
@@ -301,7 +334,7 @@ export default function App() {
                     className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-[#FF4F7B] px-7 text-base font-bold text-white shadow-md shadow-[#FF4F7B]/25 transition hover:bg-[#E03662] active:scale-[0.98]"
                   >
                     <Play className="h-5 w-5" />
-                    Play Now
+                    {t.home.playNow}
                   </button>
                   <button
                     type="button"
@@ -309,9 +342,9 @@ export default function App() {
                     className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl border border-[#2A1F3D]/15 bg-white px-5 text-sm font-bold text-[#2A1F3D] transition hover:border-[#2A1F3D]/30"
                   >
                     <Compass className="h-4 w-4 text-[#FF4F7B]" />
-                    Choose Level
+                    {t.home.chooseLevel}
                   </button>
-                  <InstallAppButton compact />
+                  <InstallAppButton compact language={language} />
                 </div>
 
                 {/* Active Partner Preview Strip */}
@@ -321,13 +354,14 @@ export default function App() {
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-[11px] font-semibold text-[#2A1F3D]/55">
-                      Current Partner · Player Level {playerLevelInfo.level}
+                      {t.home.currentPartner} · {t.home.playerLevel} {playerLevelInfo.level}
                     </p>
                     <p className="font-display truncate text-base font-extrabold text-[#2A1F3D]">
                       {activeMonster.name}
                     </p>
                     <p className="text-xs text-[#2A1F3D]/60 tabular-nums">
-                      {totalStars} stars · {getCompletedLevelCount(save)} / 20 levels cleared
+                      {totalStars} {t.home.stars} · {getCompletedLevelCount(save)} / 20{' '}
+                      {t.home.levelsCleared}
                     </p>
                   </div>
                   <button
@@ -335,7 +369,7 @@ export default function App() {
                     onClick={() => navigate('COLLECTION')}
                     className="min-h-[40px] shrink-0 whitespace-nowrap rounded-xl bg-[#2A1F3D]/8 px-3.5 text-xs font-bold text-[#2A1F3D] hover:bg-[#2A1F3D]/14"
                   >
-                    Change
+                    {t.home.change}
                   </button>
                 </div>
               </div>
@@ -344,7 +378,7 @@ export default function App() {
               <div className="relative overflow-hidden rounded-3xl bg-[#E8F8EE] shadow-md ring-1 ring-[#2A1F3D]/8 lg:col-span-6">
                 <img
                   src={HERO_BANNER_IMAGE}
-                  alt="Sweet Chomp Evolution candy meadow key art"
+                  alt="EvoBites world key art"
                   referrerPolicy="no-referrer"
                   className="aspect-[16/9] h-full w-full object-cover lg:aspect-auto"
                 />
@@ -356,38 +390,40 @@ export default function App() {
               {[
                 {
                   id: 'COLLECTION' as AppScreen,
-                  title: 'Collection',
-                  subtitle: `${save.unlockedMonsterIds.length}/18 monsters`,
+                  title: t.home.cards.collection,
+                  subtitle: `${save.unlockedMonsterIds.length}/18 ${t.home.cards.monstersCount}`,
                   icon: Sparkles,
                 },
                 {
                   id: 'EVOLUTION' as AppScreen,
-                  title: 'Evolution',
-                  subtitle: '5 family trees',
+                  title: t.home.cards.evolution,
+                  subtitle: t.home.cards.familyTrees,
                   icon: Star,
                 },
                 {
                   id: 'REWARDS' as AppScreen,
-                  title: 'Daily Rewards',
-                  subtitle: dailyReady ? 'Claim ready' : `Day ${save.dailyLoginStreak}`,
+                  title: t.home.cards.dailyRewards,
+                  subtitle: dailyReady
+                    ? t.home.cards.claimReady
+                    : `${t.home.cards.day} ${save.dailyLoginStreak}`,
                   icon: Gift,
                 },
                 {
                   id: 'MISSIONS' as AppScreen,
-                  title: 'Missions',
-                  subtitle: 'Daily goals',
+                  title: t.home.cards.missions,
+                  subtitle: t.home.cards.dailyGoals,
                   icon: Target,
                 },
                 {
                   id: 'HOW_TO_PLAY' as AppScreen,
-                  title: 'How to Play',
-                  subtitle: 'Controls & tips',
+                  title: t.home.cards.howToPlay,
+                  subtitle: t.home.cards.controlsTips,
                   icon: HelpCircle,
                 },
                 {
                   id: 'SETTINGS' as AppScreen,
-                  title: 'Settings',
-                  subtitle: 'Audio & privacy',
+                  title: t.home.cards.settings,
+                  subtitle: t.home.cards.audioPrivacy,
                   icon: Settings,
                 },
               ].map((card) => {
@@ -414,16 +450,18 @@ export default function App() {
             </section>
           </div>
         ) : screen === 'WORLDS' ? (
-          <WorldsView save={save} onStartLevel={handleStartLevel} />
+          <WorldsView save={save} language={language} onStartLevel={handleStartLevel} />
         ) : screen === 'COLLECTION' ? (
           <CollectionView
             save={save}
+            language={language}
             onSelectMonster={handleSelectMonster}
             onUnlockMonster={handleUnlockMonster}
           />
         ) : screen === 'EVOLUTION' ? (
           <EvolutionView
             save={save}
+            language={language}
             onSelectMonster={handleSelectMonster}
             onUnlockMonster={handleUnlockMonster}
           />
@@ -431,6 +469,7 @@ export default function App() {
           <RewardsMissionsView
             initialTab="rewards"
             save={save}
+            language={language}
             onClaimDaily={handleClaimDaily}
             onClaimMission={handleClaimMission}
             onClaimAchievement={handleClaimAchievement}
@@ -440,6 +479,7 @@ export default function App() {
           <RewardsMissionsView
             initialTab="missions"
             save={save}
+            language={language}
             onClaimDaily={handleClaimDaily}
             onClaimMission={handleClaimMission}
             onClaimAchievement={handleClaimAchievement}
@@ -449,6 +489,8 @@ export default function App() {
           <SettingsView
             mode="how_to_play"
             settings={save.settings}
+            language={language}
+            onChangeLanguage={handleChangeLanguage}
             onUpdateSettings={handleUpdateSettings}
             onResetProgress={handleResetProgress}
           />
@@ -456,6 +498,8 @@ export default function App() {
           <SettingsView
             mode="settings"
             settings={save.settings}
+            language={language}
+            onChangeLanguage={handleChangeLanguage}
             onUpdateSettings={handleUpdateSettings}
             onResetProgress={handleResetProgress}
           />
@@ -469,11 +513,11 @@ export default function App() {
       >
         <div className="grid h-16 grid-cols-5 items-center">
           {[
-            {id: 'HOME' as AppScreen, label: 'Home', icon: Home},
-            {id: 'WORLDS' as AppScreen, label: 'Worlds', icon: Compass},
-            {id: 'COLLECTION' as AppScreen, label: 'Monsters', icon: Sparkles},
-            {id: 'REWARDS' as AppScreen, label: 'Rewards', icon: Gift},
-            {id: 'SETTINGS' as AppScreen, label: 'Settings', icon: Settings},
+            {id: 'HOME' as AppScreen, label: t.nav.home, icon: Home},
+            {id: 'WORLDS' as AppScreen, label: t.nav.worlds, icon: Compass},
+            {id: 'COLLECTION' as AppScreen, label: t.nav.monsters, icon: Sparkles},
+            {id: 'REWARDS' as AppScreen, label: t.nav.rewards, icon: Gift},
+            {id: 'SETTINGS' as AppScreen, label: t.nav.settings, icon: Settings},
           ].map((tab) => {
             const Icon = tab.icon;
             const active = screen === tab.id || (tab.id === 'REWARDS' && screen === 'MISSIONS');
@@ -501,7 +545,7 @@ export default function App() {
         </div>
       )}
 
-      <OfflineIndicator />
+      <OfflineIndicator language={language} />
     </div>
   );
 }

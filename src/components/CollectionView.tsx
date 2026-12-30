@@ -1,21 +1,25 @@
 import React, {useState} from 'react';
 import {Check, Coins, Lock} from 'lucide-react';
 import {FAMILY_IDS, FAMILY_LABELS, MONSTERS} from '../data/monsters';
+import {getTranslations, type AppLanguage} from '../i18n/translations';
 import type {MonsterFamilyId, PlayerSave} from '../types/game';
 import {MonsterPreview} from './MonsterPreview';
 
 interface CollectionViewProps {
   save: PlayerSave;
+  language?: AppLanguage;
   onSelectMonster: (monsterId: string) => void;
   onUnlockMonster: (monsterId: string) => void;
 }
 
 export const CollectionView: React.FC<CollectionViewProps> = ({
   save,
+  language = 'en',
   onSelectMonster,
   onUnlockMonster,
 }) => {
   const [filter, setFilter] = useState<'all' | 'special' | MonsterFamilyId>('all');
+  const t = getTranslations(language);
 
   const visibleMonsters = MONSTERS.filter((m) => {
     if (filter === 'all') return true;
@@ -27,10 +31,10 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
     <div className="mx-auto max-w-6xl space-y-6 px-4 pb-24 pt-4 sm:px-6">
       <div>
         <h1 className="font-display text-2xl font-extrabold text-[#2A1F3D] sm:text-3xl">
-          Monster Collection
+          {t.collection.title}
         </h1>
         <p className="mt-1 text-sm text-[#2A1F3D]/65 tabular-nums">
-          {save.unlockedMonsterIds.length} of {MONSTERS.length} original monsters unlocked
+          {save.unlockedMonsterIds.length} / {MONSTERS.length} {t.collection.subtitle}
         </p>
       </div>
 
@@ -43,7 +47,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
             filter === 'all' ? 'bg-[#2A1F3D] text-white' : 'text-[#2A1F3D]/70 hover:bg-[#2A1F3D]/6'
           }`}
         >
-          All ({MONSTERS.length})
+          {t.collection.all} ({MONSTERS.length})
         </button>
         {FAMILY_IDS.map((fid) => (
           <button
@@ -64,7 +68,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
             filter === 'special' ? 'bg-[#FF4F7B] text-white' : 'text-[#2A1F3D]/70 hover:bg-[#2A1F3D]/6'
           }`}
         >
-          Special
+          {t.collection.special}
         </button>
       </div>
 
@@ -84,7 +88,7 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
               <div>
                 <div className="flex items-center justify-between gap-2 text-xs text-[#2A1F3D]/60">
                   <span>
-                    {monster.familyName} · Stage {monster.stage}
+                    {monster.familyName} · {t.collection.stage} {monster.stage}
                   </span>
                   <span
                     className={`font-bold ${
@@ -111,9 +115,9 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                       {monster.description}
                     </p>
                     <p className="mt-2 text-[11px] font-semibold text-[#2A1F3D]/55 tabular-nums">
-                      Speed +{Math.round(monster.baseSpeedBonus * 100)}% · Growth +
-                      {Math.round(monster.growthBonus * 100)}% · Magnet +
-                      {Math.round(monster.magnetBonus * 100)}%
+                      {t.collection.speed} +{Math.round(monster.baseSpeedBonus * 100)}% ·{' '}
+                      {t.collection.growth} +{Math.round(monster.growthBonus * 100)}% ·{' '}
+                      {t.collection.magnet} +{Math.round(monster.magnetBonus * 100)}%
                     </p>
                   </div>
                 </div>
@@ -133,10 +137,10 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                   {isActive ? (
                     <>
                       <Check className="h-4 w-4" />
-                      Selected Partner
+                      {t.collection.selectedPartner}
                     </>
                   ) : (
-                    'Select Partner'
+                    t.collection.selectPartner
                   )}
                 </button>
               ) : (
@@ -149,12 +153,12 @@ export const CollectionView: React.FC<CollectionViewProps> = ({
                   {canAfford ? (
                     <>
                       <Coins className="h-4 w-4" />
-                      Unlock · {monster.unlockCostCoins} coins
+                      {t.collection.unlock} · {monster.unlockCostCoins} {t.collection.coins}
                     </>
                   ) : (
                     <>
                       <Lock className="h-3.5 w-3.5" />
-                      {monster.unlockCostCoins} coins needed
+                      {monster.unlockCostCoins} {t.collection.coinsNeeded}
                     </>
                   )}
                 </button>

@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {Lock, Play, Star} from 'lucide-react';
 import {getLevelsForWorld} from '../data/levels';
 import {WORLDS} from '../data/worlds';
+import {getTranslations, type AppLanguage} from '../i18n/translations';
 import {
   getTotalStars,
   isLevelUnlocked,
@@ -11,11 +12,13 @@ import type {LevelDefinition, PlayerSave, WorldId} from '../types/game';
 
 interface WorldsViewProps {
   save: PlayerSave;
+  language?: AppLanguage;
   onStartLevel: (level: LevelDefinition) => void;
 }
 
-export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
+export const WorldsView: React.FC<WorldsViewProps> = ({save, language = 'en', onStartLevel}) => {
   const [selectedWorldId, setSelectedWorldId] = useState<WorldId>('candy_garden');
+  const t = getTranslations(language);
   const totalStars = getTotalStars(save);
   const selectedWorld = WORLDS.find((w) => w.id === selectedWorldId) ?? WORLDS[0];
   const levels = getLevelsForWorld(selectedWorld.id);
@@ -26,10 +29,10 @@ export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-display text-2xl font-extrabold text-[#2A1F3D] sm:text-3xl">
-            Worlds & Levels
+            {t.worlds.title}
           </h1>
-          <p className="mt-1 text-sm text-[#2A1F3D]/65">
-            5 themed worlds · 20 playable levels · {totalStars} / 60 stars earned
+          <p className="mt-1 text-sm text-[#2A1F3D]/65 tabular-nums">
+            {t.worlds.subtitle} · {totalStars} / 60 {t.worlds.starsNeeded}
           </p>
         </div>
       </div>
@@ -68,7 +71,7 @@ export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
                   <div className="absolute inset-0 flex items-center justify-center bg-[#2A1F3D]/30">
                     <span className="inline-flex items-center gap-1 rounded-lg bg-white/95 px-2.5 py-1 text-xs font-bold text-[#2A1F3D]">
                       <Lock className="h-3 w-3" />
-                      {world.unlockStarsRequired} stars
+                      {world.unlockStarsRequired} {t.worlds.starsNeeded}
                     </span>
                   </div>
                 )}
@@ -99,7 +102,7 @@ export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
           {!worldOpen && (
             <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#2A1F3D]/70">
               <Lock className="h-3.5 w-3.5" />
-              Earn {selectedWorld.unlockStarsRequired - totalStars} more stars to unlock
+              {selectedWorld.unlockStarsRequired - totalStars} {t.worlds.earnMore}
             </span>
           )}
         </div>
@@ -122,7 +125,7 @@ export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
                 <div>
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-[#2A1F3D]/55 tabular-nums">
-                      Level {level.levelNumber}
+                      {t.worlds.level} {level.levelNumber}
                     </span>
                     <div className="flex items-center gap-0.5">
                       {[1, 2, 3].map((s) => (
@@ -141,11 +144,11 @@ export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
                     {level.title}
                   </h3>
                   <p className="mt-1 text-xs text-[#2A1F3D]/60 tabular-nums">
-                    Goal {level.targetScore.toLocaleString()} · {level.durationSec}s
+                    {t.worlds.goal} {level.targetScore.toLocaleString()} · {level.durationSec}s
                   </p>
                   {progress?.bestScore ? (
                     <p className="mt-1 text-xs font-semibold text-[#10B981] tabular-nums">
-                      Best {progress.bestScore.toLocaleString()}
+                      {t.worlds.best} {progress.bestScore.toLocaleString()}
                     </p>
                   ) : null}
                 </div>
@@ -159,12 +162,12 @@ export const WorldsView: React.FC<WorldsViewProps> = ({save, onStartLevel}) => {
                   {unlocked ? (
                     <>
                       <Play className="h-3.5 w-3.5" />
-                      {progress?.completed ? 'Play Again' : 'Play'}
+                      {progress?.completed ? t.worlds.playAgain : t.worlds.play}
                     </>
                   ) : (
                     <>
                       <Lock className="h-3.5 w-3.5" />
-                      Locked
+                      {t.worlds.locked}
                     </>
                   )}
                 </button>

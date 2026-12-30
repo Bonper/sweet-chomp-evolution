@@ -1,6 +1,7 @@
 import React, {useState} from 'react';
 import {Check, Coins, Gift, Star, Trophy} from 'lucide-react';
 import {ACHIEVEMENTS, DAILY_LOGIN_REWARDS} from '../data/progression';
+import {getTranslations, type AppLanguage} from '../i18n/translations';
 import {adService} from '../services/adService';
 import {
   canClaimDailyReward,
@@ -12,6 +13,7 @@ import type {PlayerSave} from '../types/game';
 interface RewardsMissionsViewProps {
   initialTab: 'rewards' | 'missions';
   save: PlayerSave;
+  language?: AppLanguage;
   onClaimDaily: () => void;
   onClaimMission: (missionId: string) => void;
   onClaimAchievement: (achievementId: string) => void;
@@ -21,6 +23,7 @@ interface RewardsMissionsViewProps {
 export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
   initialTab,
   save,
+  language = 'en',
   onClaimDaily,
   onClaimMission,
   onClaimAchievement,
@@ -28,6 +31,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
 }) => {
   const [tab, setTab] = useState<'rewards' | 'missions' | 'achievements' | 'history'>(initialTab);
   const [adStatus, setAdStatus] = useState<string | null>(null);
+  const t = getTranslations(language);
 
   const dailyAvailable = canClaimDailyReward(save);
   const nextDay = getNextDailyRewardDay(save);
@@ -36,7 +40,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
     const res = await adService.showRewarded('rewarded_bonus_box');
     if (res.rewarded) {
       onAwardAdBonus(75, 'Verified Ad Bonus Box');
-      setAdStatus('Verified! +75 coins added.');
+      setAdStatus(`+75 ${t.rewards.coins}`);
     } else {
       setAdStatus(res.message);
     }
@@ -46,22 +50,20 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
     <div className="mx-auto max-w-6xl space-y-6 px-4 pb-24 pt-4 sm:px-6">
       <div>
         <h1 className="font-display text-2xl font-extrabold text-[#2A1F3D] sm:text-3xl">
-          Rewards & Missions
+          {t.rewards.title}
         </h1>
         <p className="mt-1 text-sm text-[#2A1F3D]/65 tabular-nums">
-          Streak: Day {save.dailyLoginStreak} · Total sweets eaten:{' '}
-          {save.stats.totalSweetsEaten.toLocaleString()} · Best score:{' '}
-          {save.highScore.toLocaleString()}
+          {t.rewards.subtitle} · {t.rewards.day} {save.dailyLoginStreak}
         </p>
       </div>
 
       {/* Segmented Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 rounded-2xl bg-white p-1.5 shadow-sm ring-1 ring-[#2A1F3D]/8">
         {[
-          {id: 'rewards', label: 'Daily Rewards'},
-          {id: 'missions', label: 'Daily Missions'},
-          {id: 'achievements', label: 'Achievements'},
-          {id: 'history', label: 'Reward History'},
+          {id: 'rewards', label: t.rewards.tabRewards},
+          {id: 'missions', label: t.rewards.tabMissions},
+          {id: 'achievements', label: t.rewards.tabAchievements},
+          {id: 'history', label: t.rewards.tabHistory},
         ].map((item) => (
           <button
             key={item.id}
@@ -96,7 +98,9 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                         : 'bg-white ring-[#2A1F3D]/10'
                   }`}
                 >
-                  <span className="text-xs font-bold text-[#2A1F3D]/60">Day {item.day}</span>
+                  <span className="text-xs font-bold text-[#2A1F3D]/60">
+                    {t.rewards.day} {item.day}
+                  </span>
                   <div className="my-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-white shadow-xs">
                     {isClaimed ? (
                       <Check className="h-5 w-5 text-[#10B981]" />
@@ -105,7 +109,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                     )}
                   </div>
                   <p className="font-display text-sm font-extrabold text-[#2A1F3D] tabular-nums">
-                    {item.coins} coins
+                    {item.coins} {t.rewards.coins}
                   </p>
                   <p className="text-[11px] font-medium text-[#2A1F3D]/55 tabular-nums">
                     +{item.xp} XP
@@ -118,11 +122,9 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
           <div className="flex flex-col gap-3 rounded-3xl bg-white p-5 shadow-sm ring-1 ring-[#2A1F3D]/8 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="font-display text-lg font-extrabold text-[#2A1F3D]">
-                {dailyAvailable ? `Day ${nextDay} Reward Ready` : 'Daily Reward Claimed'}
+                {dailyAvailable ? `${t.rewards.day} ${nextDay} · ${t.rewards.dayReady}` : t.rewards.claimedTitle}
               </h2>
-              <p className="text-xs text-[#2A1F3D]/60">
-                Come back tomorrow to continue your streak without losing progress.
-              </p>
+              <p className="text-xs text-[#2A1F3D]/60">{t.rewards.comeBackHint}</p>
             </div>
             <button
               type="button"
@@ -130,7 +132,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
               onClick={onClaimDaily}
               className="min-h-[48px] whitespace-nowrap rounded-2xl bg-[#FF4F7B] px-6 text-sm font-bold text-white transition hover:bg-[#E03662] disabled:cursor-not-allowed disabled:bg-[#2A1F3D]/12 disabled:text-[#2A1F3D]/45"
             >
-              {dailyAvailable ? 'Claim Daily Reward' : 'Come Back Tomorrow'}
+              {dailyAvailable ? t.rewards.claimDaily : t.rewards.comeBackTomorrow}
             </button>
           </div>
 
@@ -138,7 +140,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
           <div className="flex flex-col gap-3 rounded-3xl bg-[#FFFBEB] p-5 ring-1 ring-[#FFB703]/40 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="font-display text-base font-extrabold text-[#78350F]">
-                Optional Bonus Crate
+                {t.rewards.bonusCrate}
               </h2>
               <p className="text-xs text-[#92400E]">
                 {adService.getRewardedAvailabilityMessage()}
@@ -152,7 +154,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
               onClick={handleBonusBoxAd}
               className="min-h-[44px] whitespace-nowrap rounded-xl border border-[#D97706]/40 bg-white px-4 text-xs font-bold text-[#92400E] hover:bg-[#FEF3C7]"
             >
-              Claim via Ad (+75 coins)
+              {t.rewards.claimViaAd}
             </button>
           </div>
         </div>
@@ -176,7 +178,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                   <p className="mt-1 text-xs text-[#2A1F3D]/65">{mission.description}</p>
                   <div className="mt-4">
                     <div className="flex items-center justify-between text-xs font-semibold text-[#2A1F3D]/70 tabular-nums">
-                      <span>Progress</span>
+                      <span>{t.rewards.progress}</span>
                       <span>
                         {mission.progress} / {mission.target}
                       </span>
@@ -190,7 +192,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                   </div>
                   <p className="mt-3 flex items-center gap-2 text-xs font-bold text-[#D97706] tabular-nums">
                     <Coins className="h-3.5 w-3.5" />
-                    +{mission.rewardCoins} coins · +{mission.rewardXp} XP
+                    +{mission.rewardCoins} {t.rewards.coins} · +{mission.rewardXp} XP
                   </p>
                 </div>
 
@@ -206,7 +208,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                         : 'bg-[#2A1F3D]/8 text-[#2A1F3D]/45'
                   }`}
                 >
-                  {mission.claimed ? 'Claimed' : ready ? 'Claim Reward' : 'In Progress'}
+                  {mission.claimed ? t.rewards.claimed : ready ? t.rewards.claimReward : t.rewards.inProgress}
                 </button>
               </div>
             );
@@ -243,7 +245,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                       />
                     </div>
                     <p className="mt-1 text-[11px] font-semibold text-[#2A1F3D]/55 tabular-nums">
-                      {Math.min(current, ach.target)} / {ach.target} · {ach.rewardCoins} coins
+                      {Math.min(current, ach.target)} / {ach.target} · {ach.rewardCoins} {t.rewards.coins}
                     </p>
                   </div>
                 </div>
@@ -260,7 +262,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                         : 'bg-[#2A1F3D]/8 text-[#2A1F3D]/40'
                   }`}
                 >
-                  {claimed ? 'Done' : ready ? 'Claim' : 'Locked'}
+                  {claimed ? t.rewards.done : ready ? t.rewards.claim : t.rewards.locked}
                 </button>
               </div>
             );
@@ -272,25 +274,25 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
         <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-[#2A1F3D]/8">
           <div className="mb-4 grid grid-cols-2 gap-3 border-b border-[#2A1F3D]/8 pb-4 sm:grid-cols-4">
             <div>
-              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">Levels Won</p>
+              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.rewards.levelsWon}</p>
               <p className="font-display text-xl font-extrabold text-[#2A1F3D] tabular-nums">
                 {save.stats.levelsWon}
               </p>
             </div>
             <div>
-              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">Evolutions</p>
+              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.rewards.evolutions}</p>
               <p className="font-display text-xl font-extrabold text-[#2A1F3D] tabular-nums">
                 {save.stats.totalEvolutions}
               </p>
             </div>
             <div>
-              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">Best Combo</p>
+              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.rewards.bestCombo}</p>
               <p className="font-display text-xl font-extrabold text-[#2A1F3D] tabular-nums">
                 {save.stats.bestCombo}x
               </p>
             </div>
             <div>
-              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">Total Coins</p>
+              <p className="text-[11px] font-semibold text-[#2A1F3D]/55">{t.rewards.totalCoins}</p>
               <p className="font-display text-xl font-extrabold text-[#D97706] tabular-nums">
                 {save.stats.totalCoinsEarned.toLocaleString()}
               </p>
@@ -298,9 +300,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
           </div>
 
           {save.rewardHistory.length === 0 ? (
-            <p className="py-6 text-center text-sm text-[#2A1F3D]/55">
-              Play your first level or claim a daily reward to build your history.
-            </p>
+            <p className="py-6 text-center text-sm text-[#2A1F3D]/55">{t.rewards.emptyHistory}</p>
           ) : (
             <ul className="divide-y divide-[#2A1F3D]/8">
               {save.rewardHistory.map((entry) => (
@@ -313,7 +313,7 @@ export const RewardsMissionsView: React.FC<RewardsMissionsViewProps> = ({
                   </div>
                   <div className="shrink-0 text-right text-xs font-bold tabular-nums">
                     <span className={entry.coins >= 0 ? 'text-[#D97706]' : 'text-[#E11D48]'}>
-                      {entry.coins >= 0 ? `+${entry.coins}` : entry.coins} coins
+                      {entry.coins >= 0 ? `+${entry.coins}` : entry.coins} {t.rewards.coins}
                     </span>
                     {entry.xp > 0 && (
                       <span className="ml-2 inline-flex items-center gap-0.5 text-[#10B981]">

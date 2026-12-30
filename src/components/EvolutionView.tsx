@@ -1,31 +1,33 @@
 import React from 'react';
 import {ArrowRight, Coins, Lock} from 'lucide-react';
 import {FAMILY_IDS, FAMILY_LABELS, getFamilyLine, getSpecialMonsters} from '../data/monsters';
+import {getTranslations, type AppLanguage} from '../i18n/translations';
 import type {PlayerSave} from '../types/game';
 import {MonsterPreview} from './MonsterPreview';
 
 interface EvolutionViewProps {
   save: PlayerSave;
+  language?: AppLanguage;
   onSelectMonster: (monsterId: string) => void;
   onUnlockMonster: (monsterId: string) => void;
 }
 
 export const EvolutionView: React.FC<EvolutionViewProps> = ({
   save,
+  language = 'en',
   onSelectMonster,
   onUnlockMonster,
 }) => {
   const specials = getSpecialMonsters();
+  const t = getTranslations(language);
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-4 pb-24 pt-4 sm:px-6">
       <div>
         <h1 className="font-display text-2xl font-extrabold text-[#2A1F3D] sm:text-3xl">
-          Evolution Trees
+          {t.evolution.title}
         </h1>
-        <p className="mt-1 text-sm text-[#2A1F3D]/65">
-          Feed your monster during levels to evolve Stage 1 → 2 → 3 and discover new looks automatically.
-        </p>
+        <p className="mt-1 text-sm text-[#2A1F3D]/65">{t.evolution.subtitle}</p>
       </div>
 
       <div className="space-y-4">
@@ -41,7 +43,8 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                   {FAMILY_LABELS[familyId]}
                 </h2>
                 <span className="text-xs font-medium text-[#2A1F3D]/55 tabular-nums">
-                  {line.filter((m) => save.discoveredMonsterIds.includes(m.id)).length} / 3 discovered
+                  {line.filter((m) => save.discoveredMonsterIds.includes(m.id)).length} / 3{' '}
+                  {t.evolution.discovered}
                 </span>
               </div>
 
@@ -61,7 +64,7 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                         }`}
                       >
                         <span className="text-[11px] font-bold text-[#2A1F3D]/55">
-                          Stage {monster.stage} · {monster.rarity}
+                          {t.collection.stage} {monster.stage} · {monster.rarity}
                         </span>
                         <div className="my-2">
                           <MonsterPreview monster={monster} size={78} locked={!unlocked} />
@@ -70,8 +73,8 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                           {monster.name}
                         </p>
                         <p className="mt-1 text-[11px] text-[#2A1F3D]/60 tabular-nums">
-                          +{Math.round(monster.baseSpeedBonus * 100)}% Speed · +
-                          {Math.round(monster.growthBonus * 100)}% Growth
+                          +{Math.round(monster.baseSpeedBonus * 100)}% {t.collection.speed} · +
+                          {Math.round(monster.growthBonus * 100)}% {t.collection.growth}
                         </p>
                         <div className="mt-3 w-full">
                           {unlocked ? (
@@ -85,7 +88,7 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                                   : 'bg-[#2A1F3D] text-white hover:bg-[#3A2C52]'
                               }`}
                             >
-                              {active ? 'Active' : 'Equip'}
+                              {active ? t.evolution.active : t.evolution.equip}
                             </button>
                           ) : (
                             <button
@@ -95,7 +98,7 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                               className="inline-flex min-h-[40px] w-full items-center justify-center gap-1 rounded-xl bg-[#FFB703] px-3 text-xs font-bold text-[#2A1F3D] hover:bg-[#F59E0B] disabled:bg-[#2A1F3D]/10 disabled:text-[#2A1F3D]/40"
                             >
                               {canAfford ? <Coins className="h-3.5 w-3.5" /> : <Lock className="h-3 w-3" />}
-                              {monster.unlockCostCoins} coins
+                              {monster.unlockCostCoins} {t.collection.coins}
                             </button>
                           )}
                         </div>
@@ -118,11 +121,9 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
         <section className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-[#2A1F3D]/8 sm:p-6">
           <div className="border-b border-[#2A1F3D]/8 pb-3">
             <h2 className="font-display text-lg font-extrabold text-[#2A1F3D]">
-              Rare & Special Variants
+              {t.evolution.specialTitle}
             </h2>
-            <p className="text-xs text-[#2A1F3D]/60">
-              Limited-look companions with boosted movement and magnet perks
-            </p>
+            <p className="text-xs text-[#2A1F3D]/60">{t.evolution.specialSubtitle}</p>
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -137,7 +138,7 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                   className="flex flex-col items-center rounded-2xl bg-[#FFF8F1]/60 p-4 text-center ring-1 ring-[#2A1F3D]/8"
                 >
                   <span className="text-[11px] font-bold text-[#7C3AED]">
-                    {monster.rarity} · Special
+                    {monster.rarity} · {t.collection.special}
                   </span>
                   <div className="my-2">
                     <MonsterPreview monster={monster} size={78} locked={!unlocked} />
@@ -156,7 +157,7 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                             : 'bg-[#2A1F3D] text-white hover:bg-[#3A2C52]'
                         }`}
                       >
-                        {active ? 'Active' : 'Equip'}
+                        {active ? t.evolution.active : t.evolution.equip}
                       </button>
                     ) : (
                       <button
@@ -166,7 +167,7 @@ export const EvolutionView: React.FC<EvolutionViewProps> = ({
                         className="inline-flex min-h-[40px] w-full items-center justify-center gap-1 rounded-xl bg-[#FFB703] px-3 text-xs font-bold text-[#2A1F3D] hover:bg-[#F59E0B] disabled:bg-[#2A1F3D]/10 disabled:text-[#2A1F3D]/40"
                       >
                         {canAfford ? <Coins className="h-3.5 w-3.5" /> : <Lock className="h-3 w-3" />}
-                        {monster.unlockCostCoins} coins
+                        {monster.unlockCostCoins} {t.collection.coins}
                       </button>
                     )}
                   </div>
